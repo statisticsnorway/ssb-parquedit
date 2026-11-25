@@ -14,6 +14,16 @@ from .utils import SchemaUtils
 logger = logging.getLogger(__name__)
 
 
+def _to_output_format(relation: Any, output_format: str) -> Any:
+    """Convert a DuckDB relation to a pandas, polars or pyarrow result."""
+    if output_format == "pandas":
+        return relation.df()
+    if output_format == "polars":
+        return relation.pl()
+    # relation.arrow() returns a RecordBatchReader in DuckDB 2.0
+    return relation.to_arrow_table()
+
+
 class QueryOperations:
     """Query operations for reading and analyzing table data.
 
@@ -185,7 +195,7 @@ class QueryOperations:
             query += f" OFFSET {offset}"
 
         if at_time is None:
-            result = self.conn.execute(query)
+            result = self.conn.sql(query)
             logger.debug(
                 "Viewed table '%s' (where=%s, limit=%s, offset=%d)",
                 table_name,
@@ -194,7 +204,7 @@ class QueryOperations:
                 offset,
             )
         else:
-            result = self.conn.execute(query, [at_time])
+            result = self.conn.sql(query, [at_time])
             logger.debug(
                 "Viewed table '%s' at time '%s' (where=%s, limit=%s, offset=%d)",
                 table_name,
@@ -204,11 +214,7 @@ class QueryOperations:
                 offset,
             )
 
-        if output_format == "pandas":
-            return result.df()
-        if output_format == "polars":
-            return result.pl()
-        return result.arrow()
+        return _to_output_format(result, output_format)
 
     def count(
         self,
@@ -235,7 +241,7 @@ class QueryOperations:
         if where:
             query += f" WHERE {where}"
 
-        result = self.conn.execute(query).df()
+        result = self.conn.sql(query).df()
         count = int(result["count"].iloc[0])
         logger.debug("Counted %d row(s) in '%s' (where=%s)", count, table_name, where)
         return count
