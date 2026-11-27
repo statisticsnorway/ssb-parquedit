@@ -45,6 +45,21 @@ class TestView(unittest.TestCase):
         result = self.qo.view(table_name, output_format=output_format)
         self.assertEqual(result, "pyarrow")
 
+    def test_builds_current_table_query_with_shared_options(self) -> None:
+        self.qo.view(
+            "test_table",
+            where="id > 1",
+            limit=3,
+            offset=2,
+            columns=["id", "name"],
+            order_by="id DESC",
+        )
+
+        self.conn.execute.assert_called_once_with(
+            "SELECT rowid, id, name FROM test_table WHERE id > 1 "
+            "ORDER BY id DESC LIMIT 3 OFFSET 2"
+        )
+
 
 class TestTimeTravel(unittest.TestCase):
     def setUp(self) -> None:
@@ -80,6 +95,25 @@ class TestTimeTravel(unittest.TestCase):
         self.qo.time_travel(table_name, at_time=at_time, columns=columns)
         ex_call_args = [c.args[0] for c in ex.call_args_list]
         self.assertIn("rowid, " + ", ".join(columns), ex_call_args[0])
+
+    def test_binds_timestamp_and_shared_query_options(self) -> None:
+        at_time = "2024-01-01 12:00:00"
+
+        self.qo.time_travel(
+            "test_table",
+            at_time=at_time,
+            where="id > 1",
+            limit=3,
+            offset=2,
+            columns=["id", "name"],
+            order_by="id DESC",
+        )
+
+        self.conn.execute.assert_called_once_with(
+            "SELECT rowid, id, name FROM test_table AT (TIMESTAMP => ?) "
+            "WHERE id > 1 ORDER BY id DESC LIMIT 3 OFFSET 2",
+            [at_time],
+        )
 
     def test_order_by_is_set(self) -> None:
         ex = MagicMock()
