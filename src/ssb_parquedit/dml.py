@@ -23,7 +23,7 @@ from ssb_parquedit.functions import get_dapla_user
 from ssb_parquedit.utils import ChangeUtils
 from ssb_parquedit.utils import PathUtils
 
-from .query import QueryOperations
+from .metadata import get_table_tag_info
 from .utils import SchemaUtils
 
 logger = logging.getLogger(__name__)
@@ -619,7 +619,7 @@ class DMLOperations:
             raise ValueError(msg)
 
     def _get_tag_dict(self, table_name: str) -> dict[str, Any]:
-        tag_dict = QueryOperations(self.conn, self.db_config)._get_tag_info(table_name)
+        tag_dict = get_table_tag_info(self.conn, table_name)
         if tag_dict is None:
             msg = f"Tag information not found for table: '{table_name}'"
             logger.error(msg)

@@ -471,10 +471,10 @@ class TestDMLOperationsDeleteRow:
         where = "test"
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info.return_value = {
+            mock_get_tag_info.return_value = {
                 "product_name": "test",
                 "user_defined_id": "test",
             }
@@ -560,13 +560,13 @@ class TestDMLOperationsEdit:
         dml._validate_table_and_columns = MagicMock()  # type: ignore
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
             pytest.raises(
                 ValueError, match="Tag information not found for table: 't1'"
             ),
         ):
-            mock_query.return_value._get_tag_info = Mock(return_value=None)
+            mock_get_tag_info.return_value = None
             dml.edit(table_name, rowid, changes, change_event_reason, change_comment)
         execute.assert_not_called()
 
@@ -589,10 +589,10 @@ class TestDMLOperationsEdit:
         changes = {"e": ""}
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info.return_value = {
+            mock_get_tag_info.return_value = {
                 "product_name": "test",
                 "user_defined_id": "test",
             }
@@ -624,10 +624,10 @@ class TestDMLOperationsEdit:
         changes = {"e": ""}
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info.return_value = {
+            mock_get_tag_info.return_value = {
                 "product_name": "test",
                 "user_defined_id": "test",
             }
@@ -833,8 +833,8 @@ class TestDMLOperationsUpdateWhere:
         dml._validate_table_and_columns = MagicMock()  # type: ignore
         # Mock _get_tag_info to return None
         try:
-            with (patch("ssb_parquedit.dml.QueryOperations") as mock_query,):
-                mock_query._get_tag_info = MagicMock(return_value=None)
+            with (patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,):
+                mock_get_tag_info.return_value = None
                 dml.update_where(
                     table_name="test_table",
                     where="id = 1",
@@ -857,10 +857,8 @@ class TestDMLOperationsUpdateWhere:
                 None,  # ROLLBACK
             ]
         )
-        with (patch("ssb_parquedit.dml.QueryOperations") as mock_query,):
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+        with (patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,):
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
             dml.update_where(
                 table_name="test_table",
                 where="id = 1",
@@ -885,12 +883,10 @@ class TestDMLOperationsUpdateWhere:
         )
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
 
             dml.update_where(
                 table_name="test_table",
@@ -913,13 +909,11 @@ class TestDMLOperationsUpdateWhere:
         execute_mock.fetchone = MagicMock(return_value=[1])
         dml.conn.execute = execute_mock
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
             # Mock _get_tag_info to return some valid tag info
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
             with pytest.raises(ValueError, match="test_begin"):
                 dml.update_where(
                     table_name="test_table",
@@ -945,12 +939,10 @@ class TestDMLOperationsUpdateWhere:
         execute_mock.fetchone = MagicMock(return_value=[1])
         dml.conn.execute = execute_mock
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
             with pytest.raises(ValueError, match="test_begin"):
                 dml.update_where(
                     table_name="test_table",

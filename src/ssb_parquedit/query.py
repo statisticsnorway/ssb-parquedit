@@ -8,6 +8,7 @@ from typing import cast
 import pandas as pd
 
 from .functions import create_config
+from .metadata import get_table_tag_info
 from .utils import SchemaUtils
 
 logger = logging.getLogger(__name__)
@@ -298,15 +299,8 @@ class QueryOperations:
         return tables
 
     def _get_tag_info(self, table_name: str) -> dict[str, Any] | None:
-        result = self.conn.execute(
-            "SELECT table_comment FROM information_schema.tables WHERE table_name = ?",
-            [table_name],
-        ).df()
-
-        if result.empty or result["TABLE_COMMENT"].iloc[0] is None:
-            return None
-
-        return cast(dict[str, Any], json.loads(str(result["TABLE_COMMENT"].iloc[0])))
+        """Return the JSON table-comment metadata, if the table has any."""
+        return get_table_tag_info(self.conn, table_name)
 
     def get_edits(self, table_name: str | None = None) -> pd.DataFrame:
         """Retrieve changelog entries from DuckLake snapshots.
