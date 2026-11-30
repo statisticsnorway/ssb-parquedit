@@ -111,8 +111,7 @@ class DuckDBConnection:
             ' AS {db_config["catalog_name"]}
             (DATA_PATH '{db_config["data_path"]}',
             METADATA_SCHEMA {db_config["metadata_schema"]},
-            DATA_INLINING_ROW_LIMIT 300,
-            AUTOMATIC_MIGRATION TRUE);
+            DATA_INLINING_ROW_LIMIT 300);
             """)
         self._conn.sql(f"USE {db_config['catalog_name']}")
 
