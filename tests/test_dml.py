@@ -96,9 +96,9 @@ class TestBuildAuditMetadata:
         }
 
         with pytest.raises(TypeError):
-            DMLOperations._build_audit_metadata(**common)
+            DMLOperations._build_audit_metadata(**common)  # type: ignore
 
-        metadata = DMLOperations._build_audit_metadata(**common, json_default=str)
+        metadata = DMLOperations._build_audit_metadata(**common, json_default=str)  # type: ignore
         assert _loads(metadata)["value"] == "(1+2j)"
 
 

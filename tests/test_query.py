@@ -55,7 +55,7 @@ class TestView(unittest.TestCase):
             order_by="id DESC",
         )
 
-        self.conn.execute.assert_called_once_with(
+        self.conn.execute.assert_called_once_with(  # type: ignore
             "SELECT rowid, id, name FROM test_table WHERE id > 1 "
             "ORDER BY id DESC LIMIT 3 OFFSET 2"
         )
@@ -109,7 +109,7 @@ class TestTimeTravel(unittest.TestCase):
             order_by="id DESC",
         )
 
-        self.conn.execute.assert_called_once_with(
+        self.conn.execute.assert_called_once_with(  # type: ignore
             "SELECT rowid, id, name FROM test_table AT (TIMESTAMP => ?) "
             "WHERE id > 1 ORDER BY id DESC LIMIT 3 OFFSET 2",
             [at_time],
