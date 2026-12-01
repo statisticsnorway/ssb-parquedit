@@ -2,11 +2,14 @@
 
 import json
 import logging
+from collections.abc import Callable
+from collections.abc import Generator
+from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import Any
 from typing import Literal
 from typing import get_args
 
-import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow as pa
@@ -17,9 +20,10 @@ from tenacity import stop_after_attempt
 from tenacity import wait_random
 
 from ssb_parquedit.functions import get_dapla_user
+from ssb_parquedit.utils import ChangeUtils
 from ssb_parquedit.utils import PathUtils
 
-from .query import QueryOperations
+from .metadata import get_table_tag_info
 from .utils import SchemaUtils
 
 logger = logging.getLogger(__name__)
@@ -87,6 +91,23 @@ class DMLOperations:
             logger.error(msg)
             raise TypeError(msg)
 
+    @contextmanager
+    def _transaction(self) -> Generator[None]:
+        """Run the enclosed operations in a database transaction.
+
+        Commit on successful completion and roll back if an exception occurs.
+        """
+        try:
+            self.conn.execute("BEGIN")
+            yield
+            self.conn.execute("COMMIT")
+        except BaseException:
+            try:
+                self.conn.execute("ROLLBACK")
+            except Exception:
+                logger.exception("Rollback failed")
+            raise
+
     def _call_set_commit_message(
         self, dapla_user: str, extra_info: str | None = None
     ) -> None:
@@ -99,6 +120,59 @@ class DMLOperations:
         self.conn.execute(
             "CALL set_commit_message(?, ?, ?)", [dapla_user, None, extra_info]
         )
+
+    @staticmethod
+    def _build_audit_metadata(
+        *,
+        change_type: Literal["UPDATE", "DELETE"],
+        change_event: Literal["M", "A"],
+        change_event_reason: str,
+        changed_by: str,
+        table_name: str,
+        product_name: str | None,
+        change_comment: str,
+        details: Mapping[str, Any],
+        json_default: Callable[[Any], Any] | None = None,
+    ) -> str:
+        """Build serialized commit metadata from shared and operation-specific fields.
+
+        Args:
+            change_type: Type of change being recorded.
+            change_event: Event code associated with the change.
+            change_event_reason: Reason for the change.
+            changed_by: User who made the change.
+            table_name: Name of the changed table.
+            product_name: Product associated with the table, if available.
+            change_comment: Human-readable description of the change.
+            details: Operation-specific metadata fields.
+            json_default: Optional JSON fallback, preserving operation-specific
+                serialization behavior for non-JSON values.
+
+        Returns:
+            The audit metadata serialized as JSON.
+
+        Raises:
+            ValueError: If operation-specific details try to replace a shared field.
+        """
+        envelope = {
+            "change_type": change_type,
+            "change_event": change_event,
+            "change_event_reason": change_event_reason,
+            "changed_by": changed_by,
+            "table_name": table_name,
+            "product_name": product_name,
+            "change_comment": change_comment,
+        }
+        collisions = envelope.keys() & details.keys()
+        if collisions:
+            raise ValueError(
+                f"Audit details cannot override envelope fields: {sorted(collisions)}"
+            )
+
+        metadata = {**envelope, **details}
+        if json_default is None:
+            return json.dumps(metadata)
+        return json.dumps(metadata, default=json_default)
 
     def _insert_from_dataframe(
         self, table_name: str, data: pd.DataFrame | pl.DataFrame
@@ -217,88 +291,6 @@ class DMLOperations:
             logger.error(msg)
             raise TypeError(msg)
 
-    def _parse_change_key(self, key: str | int, changes: Any) -> tuple[str | int, Any]:
-        """Parse a change key into its base key and nested path.
-
-        Args:
-            key: The change key, which may include nested path segments. Can contain dot notation, list indices, or a combination thereof.
-            changes: The corresponding change value.
-
-        Returns:
-            A tuple of (base_key, changes), where base_key is the top-level key
-            and changes is the potentially nested dictionary representing the
-            changes to apply.
-        """
-        if isinstance(key, str):
-            key, path = PathUtils.parse_path(key)
-            if path:
-                path.reverse()
-                for k in path:
-                    changes = {k: changes}
-        return key, changes
-
-    def _normalize_change_dict(self, changes: dict[Any, Any]) -> dict[Any, Any]:
-        normalized: dict[Any, Any] = {}
-        for key, value in changes.items():
-            k, c = self._parse_change_key(key, value)
-            if isinstance(c, dict):
-                c = self._normalize_change_dict(c)
-
-            if k in normalized:
-                normalized[k] = self._merge_dicts(normalized[k], c)
-            else:
-                normalized[k] = c
-        return normalized
-
-    def _merge_dicts(self, a: dict[Any, Any], b: dict[Any, Any]) -> dict[Any, Any]:
-        """Merge two dictionaries recursively, with values from `b` overwriting those in `a`.
-
-        Args:
-            a: The first dictionary.
-            b: The second dictionary, whose values will overwrite those in `a`.
-
-        Returns:
-            The merged dictionary.
-        """
-        for key, value in b.items():
-            if key in a and isinstance(a[key], dict) and isinstance(value, dict):
-                a[key] = self._merge_dicts(a[key], value)
-            else:
-                a[key] = value
-        return a
-
-    def _get_data(self, data: dict[str, Any] | list[Any] | Any, key: str | int) -> Any:
-        """Retrieve the nested data corresponding to the given key from a dictionary or list.
-
-        Args:
-            data: The dictionary or list to retrieve data from.
-            key: The key or index to access within the data.
-
-        Returns:
-            The nested data corresponding to the key.
-
-        Raises:
-            TypeError: If the key does not exist or is out of bounds, or if the data is not a dictionary or list.
-        """
-        if isinstance(data, dict):
-            if key not in data.keys():
-                raise TypeError(f"Key '{key}' does not exist in the column")
-            inner_column = data[str(key)]
-        elif isinstance(data, list) or isinstance(data, np.ndarray):
-            if int(key) >= len(data) or int(key) < 0:
-                raise TypeError(f"Index '{key}' out of bounds")
-            inner_column = data[int(key)]
-        else:
-            print(f"Invalid data type: {type(data)}")
-            raise TypeError("Changes must follow schema of the table")
-        try:
-            if isinstance(inner_column, str):
-                tmp = json.loads(inner_column)
-                inner_column = tmp
-        except json.JSONDecodeError:
-            pass
-        return inner_column
-
     def _create_update_data_dataframe(
         self, row: pd.DataFrame, changes: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -317,7 +309,7 @@ class DMLOperations:
         data = row.to_dict(orient="records")[0]
 
         for col, val in changes.items():
-            inner_data = self._get_data(data, col)
+            inner_data = ChangeUtils.get_data(data, col)
             inner_new, inner_old = self._create_update_data(inner_data, val)
             new_values[col] = inner_new
             old_values[col] = inner_old
@@ -338,7 +330,7 @@ class DMLOperations:
             inner_new = data
 
             for k, v in changes.items():
-                inner_column = self._get_data(data, k)
+                inner_column = ChangeUtils.get_data(data, k)
                 t_new, t_old = self._create_update_data(inner_column, v)
                 inner_new[k] = t_new
                 inner_old[k] = t_old
@@ -374,8 +366,6 @@ class DMLOperations:
             change_event_reason: A reason code describing the type of change. Must be one of the valid update causes defined in VALID_UPDATE_CAUSES.
             change_comment: A human-readable comment describing the change.
 
-        Raises:
-            Exception: Re-raises any exception that occurs during the transaction after rolling back.
         """
         # Coerce numpy/pandas integer types (e.g. numpy.int64 from a DataFrame
         # column) to a native Python int — DuckDB's parameter binding can't
@@ -388,18 +378,15 @@ class DMLOperations:
         # validate table and columns — shared
         self._validate_table_and_columns(table_name, changes)
 
-        dapla_user = get_dapla_user()
-
         # get product_name
         tag_dict = self._get_tag_dict(table_name)
         product_name = tag_dict.get("product_name")
-
-        # get user_defined_id
         user_defined_id = tag_dict.get("user_defined_id")
+        dapla_user: str = get_dapla_user()
 
-        try:
-            self.conn.execute("BEGIN")
+        changes = ChangeUtils.normalize_change_dict(changes)
 
+        with self._transaction():
             # get current row
             row = self.conn.execute(
                 f"SELECT * FROM {table_name} WHERE rowid = ?", [rowid]
@@ -413,28 +400,26 @@ class DMLOperations:
                 for col, val in zip(user_defined_id, unique_row, strict=True)
             }
 
-            changes = self._normalize_change_dict(changes)
-
             new_values, old_values = self._create_update_data_dataframe(row, changes)
 
             set_clause = ", ".join(f"{col} = ?" for col in new_values.keys())
             values = [*list(new_values.values()), rowid]
 
-            extra_info = json.dumps(
-                {
-                    "change_type": "UPDATE",
-                    "change_event": "M",
-                    "change_event_reason": change_event_reason,
-                    "changed_by": dapla_user,
-                    "table_name": table_name,
+            extra_info = self._build_audit_metadata(
+                change_type="UPDATE",
+                change_event="M",
+                change_event_reason=change_event_reason,
+                changed_by=dapla_user,
+                table_name=table_name,
+                product_name=product_name,
+                change_comment=change_comment,
+                details={
                     "rowid": rowid,
                     "affected_rows": 1,
                     "user_defined_id": key_values,
-                    "change_comment": change_comment,
-                    "product_name": product_name,
                     "old_values": old_values,
                     "new_values": changes,
-                }
+                },
             )
 
             self.conn.execute(
@@ -448,20 +433,12 @@ class DMLOperations:
 
             self._call_set_commit_message(dapla_user, extra_info)
 
-            self.conn.execute("COMMIT")
-            logger.info(
-                "Edited row %d in '%s' (reason=%s)",
-                rowid,
-                table_name,
-                change_event_reason,
-            )
-
-        except Exception:
-            try:
-                self.conn.execute("ROLLBACK")
-            except Exception:
-                pass  # transaction already rolled back by DuckDB
-            raise
+        logger.info(
+            "Edited row %d in '%s' (reason=%s)",
+            rowid,
+            table_name,
+            change_event_reason,
+        )
 
     @retry(
         stop=stop_after_attempt(max_attempt_number=MAX_RETRY_ATTEMPTS),
@@ -493,10 +470,7 @@ class DMLOperations:
 
         Raises:
             ValueError: If change_event_reason is not a valid update cause.
-            Exception: Re-raises any exception that occurs during the transaction after rolling back.
         """
-        self._validate_change_reason(change_event_reason)
-
         if not where or not where.strip():
             raise ValueError("'where' must be a non-empty SQL condition")
         if ";" in where or "--" in where or "/*" in where:
@@ -504,23 +478,22 @@ class DMLOperations:
         if not changes:
             raise ValueError("'changes' must not be empty")
 
-        self._validate_table_and_columns(table_name, changes)
-        changes = self._normalize_change_dict(changes)
+        self._validate_change_reason(change_event_reason)
 
-        dapla_user = get_dapla_user()
+        self._validate_table_and_columns(table_name, changes)
 
         tag_dict = self._get_tag_dict(table_name)
+        product_name = tag_dict.get("product_name")
+        dapla_user = get_dapla_user()
 
+        changes = ChangeUtils.normalize_change_dict(changes)
         set_clause = ", ".join(f'"{col}" = ?' for col in changes)
 
-        try:
-            self.conn.execute("BEGIN")
-
+        with self._transaction():
             affected = self.conn.execute(
                 f"SELECT count(*) FROM {table_name} WHERE {where}"
             ).fetchone()[0]
             if affected == 0:
-                self.conn.execute("ROLLBACK")
                 logger.warning("update_where matched 0 rows in '%s'", table_name)
                 return
 
@@ -529,38 +502,29 @@ class DMLOperations:
                 list(changes.values()),
             )
 
-            extra_info = json.dumps(
-                {
-                    "change_type": "UPDATE",
-                    "change_event": "A",
-                    "change_event_reason": change_event_reason,
-                    "changed_by": dapla_user,
-                    "table_name": table_name,
-                    "product_name": tag_dict.get("product_name"),
+            extra_info = self._build_audit_metadata(
+                change_type="UPDATE",
+                change_event="A",
+                change_event_reason=change_event_reason,
+                changed_by=dapla_user,
+                table_name=table_name,
+                product_name=product_name,
+                change_comment=change_comment,
+                details={
                     "affected_rows": affected,
                     "where_clause": where,
                     "updates": [f"{c}: {v!r}" for c, v in changes.items()],
-                    "change_comment": change_comment,
                 },
-                default=str,
+                json_default=str,
             )
-
             self._call_set_commit_message(dapla_user, extra_info)
 
-            self.conn.execute("COMMIT")
-            logger.info(
-                "Updated %d rows in '%s' (reason=%s)",
-                affected,
-                table_name,
-                change_event_reason,
-            )
-
-        except Exception:
-            try:
-                self.conn.execute("ROLLBACK")
-            except Exception:
-                pass  # transaction already rolled back by DuckDB
-            raise
+        logger.info(
+            "Updated %d rows in '%s' (reason=%s)",
+            affected,
+            table_name,
+            change_event_reason,
+        )
 
     @retry(
         stop=stop_after_attempt(max_attempt_number=MAX_RETRY_ATTEMPTS),
@@ -594,8 +558,6 @@ class DMLOperations:
         Raises:
             ValueError: If change_event_reason is not a valid update cause, or
                 if no rows match the given where clause.
-            Exception: Re-raised if the delete transaction fails for any other
-                reason, after rolling back.
         """
         # validate cause — specific to update/delete
         self._validate_change_reason(change_event_reason)
@@ -609,8 +571,7 @@ class DMLOperations:
         tag_dict = self._get_tag_dict(table_name)
         product_name = tag_dict.get("product_name")
 
-        try:
-            self.conn.execute("BEGIN")
+        with self._transaction():
 
             # select the rows to delete, using the same `where` filter as view()
             matches = self.conn.execute(
@@ -622,41 +583,33 @@ class DMLOperations:
                 logger.error(msg)
                 raise ValueError(msg)
 
-            extra_info = json.dumps(
-                {
-                    "change_type": "DELETE",
-                    "change_event": "M",
-                    "change_event_reason": change_event_reason,
-                    "changed_by": dapla_user,
-                    "table_name": table_name,
+            extra_info = self._build_audit_metadata(
+                change_type="DELETE",
+                change_event="M",
+                change_event_reason=change_event_reason,
+                changed_by=dapla_user,
+                table_name=table_name,
+                product_name=product_name,
+                change_comment=change_comment,
+                details={
                     "where_clause": where,
                     "affected_rows": len(matches),
                     "user_defined_id": None,
-                    "change_comment": change_comment,
-                    "product_name": product_name,
                     "old_values": None,
                     "new_values": None,
-                }
+                },
             )
 
             self.conn.execute(f"DELETE FROM {table_name} WHERE {where}")
 
             self._call_set_commit_message(dapla_user, extra_info)
 
-            self.conn.execute("COMMIT")
-            logger.info(
-                "Deleted %d row(s) from '%s' (reason=%s)",
-                len(matches),
-                table_name,
-                change_event_reason,
-            )
-
-        except Exception:
-            try:
-                self.conn.execute("ROLLBACK")
-            except Exception:
-                pass  # transaction already rolled back by DuckDB
-            raise
+        logger.info(
+            "Deleted %d row(s) from '%s' (reason=%s)",
+            len(matches),
+            table_name,
+            change_event_reason,
+        )
 
     def _validate_change_reason(self, change_event_reason: str) -> None:
         if change_event_reason not in get_args(VALID_UPDATE_CAUSES):
@@ -665,7 +618,7 @@ class DMLOperations:
             raise ValueError(msg)
 
     def _get_tag_dict(self, table_name: str) -> dict[str, Any]:
-        tag_dict = QueryOperations(self.conn, self.db_config)._get_tag_info(table_name)
+        tag_dict = get_table_tag_info(self.conn, table_name)
         if tag_dict is None:
             msg = f"Tag information not found for table: '{table_name}'"
             logger.error(msg)
@@ -734,9 +687,6 @@ class DMLOperations:
             script_id: Identifier of the script executing this update.
             script_info: Additional information about the script context.
 
-        Raises:
-            Exception: On database errors; transaction is rolled back automatically.
-
         Note:
             - Transaction is automatically rolled back on any exception.
             - Change metadata is recorded including affected rows, columns, and user information.
@@ -758,35 +708,27 @@ class DMLOperations:
 
         self._validate_table_and_columns(table_name, column_dict)
 
-        extra_info = json.dumps(
-            {
-                "change_type": "UPDATE",
-                "change_event": "A",
-                "change_event_reason": change_event_reason,
-                "changed_by": dapla_user,
-                "table_name": table_name,
+        extra_info = self._build_audit_metadata(
+            change_type="UPDATE",
+            change_event="A",
+            change_event_reason=change_event_reason,
+            changed_by=dapla_user,
+            table_name=table_name,
+            product_name=product_name,
+            change_comment=change_comment,
+            details={
                 "affected_rows": len(changes.keys()),
-                "change_comment": change_comment,
-                "product_name": product_name,
                 "updated_columns": list(column_dict.keys()),
                 "script_id": script_id,
                 "script_info": script_info,
-            }
+            },
         )
-        try:
-            self.conn.execute("BEGIN")
+        with self._transaction():
             if column_dict:
                 self._bulk_update_rows(table_name, changes, list(column_dict))
 
             self._call_set_commit_message(dapla_user, extra_info)
 
-            self.conn.execute("COMMIT")
-            logger.info(
-                f"Bulk update successful for table '{table_name}' {len(changes.keys())} rows updated"
-            )
-        except Exception:
-            try:
-                self.conn.execute("ROLLBACK")
-            except Exception:
-                pass  # transaction already rolled back by DuckDB
-            raise
+        logger.info(
+            f"Bulk update successful for table '{table_name}' {len(changes.keys())} rows updated"
+        )

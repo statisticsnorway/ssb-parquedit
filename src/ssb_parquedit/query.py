@@ -8,6 +8,7 @@ from typing import cast
 import pandas as pd
 
 from .functions import create_config
+from .metadata import get_table_tag_info
 from .utils import SchemaUtils
 
 logger = logging.getLogger(__name__)
@@ -61,9 +62,6 @@ class QueryOperations:
         Returns:
             Data in the specified format (pandas DataFrame, polars DataFrame, or pyarrow Table).
 
-        Raises:
-            ValueError: If output_format is not "pandas", "polars", or "pyarrow".
-
         Example:
             >>> # doctest: +SKIP
             >>> # Simple view - first 5 rows as pandas DataFrame
@@ -87,48 +85,16 @@ class QueryOperations:
             >>> # Return as pyarrow Table
             >>> query.view("users", limit=10, output_format="pyarrow")
         """
-        if output_format not in ("pandas", "polars", "pyarrow"):
-            msg = f"Unknown output_format: {output_format}. Must be 'pandas', 'polars', or 'pyarrow'."
-            logger.error(msg)
-            raise ValueError(msg)
-
-        SchemaUtils.validate_table_name(table_name)
-
-        # Build SELECT clause
-        if columns:
-            select_clause = "rowid, " + ", ".join(columns)
-        else:
-            select_clause = "rowid, *"
-
-        query = f"SELECT {select_clause} FROM {table_name}"
-
-        if where:
-            query += f" WHERE {where}"
-
-        if order_by:
-            query += f" ORDER BY {order_by}"
-
-        if limit is not None:
-            query += f" LIMIT {limit}"
-        if offset > 0:
-            query += f" OFFSET {offset}"
-
-        result = self.conn.execute(query)
-
-        logger.debug(
-            "Viewed table '%s' (where=%s, limit=%s, offset=%d)",
+        return self._view_at_time(
             table_name,
-            where,
-            limit,
-            offset,
+            at_time=None,
+            where=where,
+            limit=limit,
+            offset=offset,
+            columns=columns,
+            order_by=order_by,
+            output_format=output_format,
         )
-
-        if output_format == "pandas":
-            return result.df()
-        elif output_format == "polars":
-            return result.pl()
-        else:
-            return result.arrow()
 
     def time_travel(
         self,
@@ -163,9 +129,6 @@ class QueryOperations:
         Returns:
             Data in the specified format (pandas DataFrame, polars DataFrame, or pyarrow Table).
 
-        Raises:
-            ValueError: If output_format is not "pandas", "polars", or "pyarrow".
-
         Example:
             >>> # doctest: +SKIP
             >>> # View a table as it was at a specific point in time
@@ -176,6 +139,30 @@ class QueryOperations:
             ...     "users", at_time="2026-09-26 00:00:00", where="id = 1", limit=5
             ... )
         """
+        return self._view_at_time(
+            table_name,
+            at_time=at_time,
+            where=where,
+            limit=limit,
+            offset=offset,
+            columns=columns,
+            order_by=order_by,
+            output_format=output_format,
+        )
+
+    def _view_at_time(
+        self,
+        table_name: str,
+        *,
+        at_time: str | None,
+        where: str | None,
+        limit: int | None,
+        offset: int,
+        columns: list[str] | None,
+        order_by: str | None,
+        output_format: str,
+    ) -> Any:
+        """Build and execute the shared current or time-travel table query."""
         if output_format not in ("pandas", "polars", "pyarrow"):
             msg = f"Unknown output_format: {output_format}. Must be 'pandas', 'polars', or 'pyarrow'."
             logger.error(msg)
@@ -183,42 +170,45 @@ class QueryOperations:
 
         SchemaUtils.validate_table_name(table_name)
 
-        # Build SELECT clause
-        if columns:
-            select_clause = "rowid, " + ", ".join(columns)
-        else:
-            select_clause = "rowid, *"
-
-        query = f"SELECT {select_clause} FROM {table_name} AT (TIMESTAMP => ?)"
+        select_clause = "rowid, " + ", ".join(columns) if columns else "rowid, *"
+        query = f"SELECT {select_clause} FROM {table_name}"
+        if at_time is not None:
+            query += " AT (TIMESTAMP => ?)"
 
         if where:
             query += f" WHERE {where}"
-
         if order_by:
             query += f" ORDER BY {order_by}"
-
         if limit is not None:
             query += f" LIMIT {limit}"
         if offset > 0:
             query += f" OFFSET {offset}"
 
-        result = self.conn.execute(query, [at_time])
-
-        logger.debug(
-            "Viewed table '%s' at time '%s' (where=%s, limit=%s, offset=%d)",
-            table_name,
-            at_time,
-            where,
-            limit,
-            offset,
-        )
+        if at_time is None:
+            result = self.conn.execute(query)
+            logger.debug(
+                "Viewed table '%s' (where=%s, limit=%s, offset=%d)",
+                table_name,
+                where,
+                limit,
+                offset,
+            )
+        else:
+            result = self.conn.execute(query, [at_time])
+            logger.debug(
+                "Viewed table '%s' at time '%s' (where=%s, limit=%s, offset=%d)",
+                table_name,
+                at_time,
+                where,
+                limit,
+                offset,
+            )
 
         if output_format == "pandas":
             return result.df()
-        elif output_format == "polars":
+        if output_format == "polars":
             return result.pl()
-        else:
-            return result.arrow()
+        return result.arrow()
 
     def count(
         self,
@@ -303,15 +293,8 @@ class QueryOperations:
         return tables
 
     def _get_tag_info(self, table_name: str) -> dict[str, Any] | None:
-        result = self.conn.execute(
-            "SELECT table_comment FROM information_schema.tables WHERE table_name = ?",
-            [table_name],
-        ).df()
-
-        if result.empty or result["TABLE_COMMENT"].iloc[0] is None:
-            return None
-
-        return cast(dict[str, Any], json.loads(str(result["TABLE_COMMENT"].iloc[0])))
+        """Return the JSON table-comment metadata, if the table has any."""
+        return get_table_tag_info(self.conn, table_name)
 
     def get_edits(self, table_name: str | None = None) -> pd.DataFrame:
         """Retrieve changelog entries from DuckLake snapshots.

@@ -1,9 +1,11 @@
 """Unit tests for DMLOperations.delete_row() and ParquEdit.delete_row()."""
 
 from json import dumps as _dumps
+from json import loads as _loads
 from typing import Any
 from unittest.mock import MagicMock
 from unittest.mock import Mock
+from unittest.mock import call
 from unittest.mock import patch
 
 import numpy as np
@@ -41,6 +43,168 @@ def cities_table(pe: ParquEdit) -> ParquEdit:
 
 def dumps_wrapper(*args: Any, **kwargs: Any) -> str:
     return _dumps(*args, **(kwargs | {"default": lambda obj: "mock"}))
+
+
+class TestBuildAuditMetadata:
+    def test_builds_shared_envelope_and_operation_details(self) -> None:
+        metadata = DMLOperations._build_audit_metadata(
+            change_type="UPDATE",
+            change_event="M",
+            change_event_reason="REVIEW",
+            changed_by="test-user",
+            table_name="cities",
+            product_name="test-product",
+            change_comment="corrected a value",
+            details={"rowid": 12, "affected_rows": 1},
+        )
+
+        assert _loads(metadata) == {
+            "change_type": "UPDATE",
+            "change_event": "M",
+            "change_event_reason": "REVIEW",
+            "changed_by": "test-user",
+            "table_name": "cities",
+            "product_name": "test-product",
+            "change_comment": "corrected a value",
+            "rowid": 12,
+            "affected_rows": 1,
+        }
+
+    def test_rejects_details_that_override_shared_fields(self) -> None:
+        with pytest.raises(ValueError, match="cannot override envelope fields"):
+            DMLOperations._build_audit_metadata(
+                change_type="UPDATE",
+                change_event="M",
+                change_event_reason="REVIEW",
+                changed_by="test-user",
+                table_name="cities",
+                product_name="test-product",
+                change_comment="corrected a value",
+                details={"table_name": "other_table"},
+            )
+
+    def test_custom_json_default_is_optional(self) -> None:
+        common = {
+            "change_type": "UPDATE",
+            "change_event": "A",
+            "change_event_reason": "REVIEW",
+            "changed_by": "test-user",
+            "table_name": "cities",
+            "product_name": "test-product",
+            "change_comment": "bulk update",
+            "details": {"value": 1 + 2j},
+        }
+
+        with pytest.raises(TypeError):
+            DMLOperations._build_audit_metadata(**common)  # type: ignore
+
+        metadata = DMLOperations._build_audit_metadata(**common, json_default=str)  # type: ignore
+        assert _loads(metadata)["value"] == "(1+2j)"
+
+
+class TestDMLOperationsTransaction:
+    def test_commits_after_successful_body(self) -> None:
+        connection = MagicMock()
+        dml = DMLOperations(connection)
+
+        with dml._transaction():
+            connection.execute.assert_called_once_with("BEGIN")
+            connection.execute("SELECT 1")
+
+        assert connection.execute.call_args_list == [
+            call("BEGIN"),
+            call("SELECT 1"),
+            call("COMMIT"),
+        ]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ValueError("body failed"),
+            StopIteration("body stopped"),
+            KeyboardInterrupt(),
+            SystemExit(1),
+        ],
+        ids=["value-error", "stop-iteration", "keyboard-interrupt", "system-exit"],
+    )
+    def test_rolls_back_and_propagates_body_exception(
+        self, error: BaseException
+    ) -> None:
+        connection = MagicMock()
+        dml = DMLOperations(connection)
+
+        with pytest.raises(type(error)) as exc_info:
+            with dml._transaction():
+                raise error
+
+        assert exc_info.value is error
+        assert connection.execute.call_args_list == [call("BEGIN"), call("ROLLBACK")]
+
+    def test_begin_failure_rolls_back_without_entering_body(self) -> None:
+        connection = MagicMock()
+        error = RuntimeError("begin failed")
+        connection.execute.side_effect = [error, None]
+        dml = DMLOperations(connection)
+        body = Mock()
+
+        with pytest.raises(RuntimeError, match="begin failed") as exc_info:
+            with dml._transaction():
+                body()
+
+        assert exc_info.value is error
+        body.assert_not_called()
+        assert connection.execute.call_args_list == [call("BEGIN"), call("ROLLBACK")]
+
+    def test_commit_failure_rolls_back_and_propagates_exception(self) -> None:
+        connection = MagicMock()
+        error = RuntimeError("commit failed")
+        connection.execute.side_effect = [None, error, None]
+        dml = DMLOperations(connection)
+
+        with pytest.raises(RuntimeError, match="commit failed") as exc_info:
+            with dml._transaction():
+                pass
+
+        assert exc_info.value is error
+        assert connection.execute.call_args_list == [
+            call("BEGIN"),
+            call("COMMIT"),
+            call("ROLLBACK"),
+        ]
+
+    @pytest.mark.parametrize("failure_stage", ["begin", "body", "commit"])
+    def test_rollback_failure_logs_and_preserves_original_exception(
+        self, failure_stage: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        connection = MagicMock()
+        error = ValueError(f"{failure_stage} failed")
+        rollback_error = RuntimeError("rollback failed")
+        side_effects = {
+            "begin": [error, rollback_error],
+            "body": [None, rollback_error],
+            "commit": [None, error, rollback_error],
+        }
+        connection.execute.side_effect = side_effects[failure_stage]
+        dml = DMLOperations(connection)
+
+        with pytest.raises(ValueError, match=f"{failure_stage} failed") as exc_info:
+            with dml._transaction():
+                if failure_stage == "body":
+                    raise error
+
+        assert exc_info.value is error
+        expected_calls = [call("BEGIN")]
+        if failure_stage == "commit":
+            expected_calls.append(call("COMMIT"))
+        assert connection.execute.call_args_list == [*expected_calls, call("ROLLBACK")]
+        record = next(
+            record
+            for record in caplog.records
+            if record.name == "ssb_parquedit.dml"
+            and record.getMessage() == "Rollback failed"
+        )
+        assert record.exc_info is not None
+        assert record.exc_info[1] is rollback_error
 
 
 # ── delete_row: happy path ────────────────────────────────────────────────────
@@ -307,10 +471,10 @@ class TestDMLOperationsDeleteRow:
         where = "test"
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info.return_value = {
+            mock_get_tag_info.return_value = {
                 "product_name": "test",
                 "user_defined_id": "test",
             }
@@ -396,13 +560,13 @@ class TestDMLOperationsEdit:
         dml._validate_table_and_columns = MagicMock()  # type: ignore
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
             pytest.raises(
                 ValueError, match="Tag information not found for table: 't1'"
             ),
         ):
-            mock_query.return_value._get_tag_info = Mock(return_value=None)
+            mock_get_tag_info.return_value = None
             dml.edit(table_name, rowid, changes, change_event_reason, change_comment)
         execute.assert_not_called()
 
@@ -425,10 +589,10 @@ class TestDMLOperationsEdit:
         changes = {"e": ""}
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info.return_value = {
+            mock_get_tag_info.return_value = {
                 "product_name": "test",
                 "user_defined_id": "test",
             }
@@ -460,10 +624,10 @@ class TestDMLOperationsEdit:
         changes = {"e": ""}
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info.return_value = {
+            mock_get_tag_info.return_value = {
                 "product_name": "test",
                 "user_defined_id": "test",
             }
@@ -578,106 +742,6 @@ class TestDMLOperationsCreateUpdateData:
         assert old == {"a": [10], "b": 2}
 
 
-class TestDMLOperationsNormalizeChangeDict:
-    def test_normalize_change_dict(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        changes = {"a.b": 1, "c": 2}
-        normalized = dml._normalize_change_dict(changes)
-        assert normalized == {"a": {"b": 1}, "c": 2}
-
-    def test_normalize_change_dict_more_than_one_list_entry(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        changes = {"a[0]": 1, "a[1]": 2}
-        normalized = dml._normalize_change_dict(changes)
-        assert normalized == {"a": {0: 1, 1: 2}}
-
-    def test_normalize_change_dict_nested(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        changes = {"a.b[0].c": 1, "a.b[1].d": "test"}
-        normalized = dml._normalize_change_dict(changes)
-        assert normalized == {"a": {"b": {0: {"c": 1}, 1: {"d": "test"}}}}
-
-
-class TestDMLOperationsGetData:
-    def test_get_data_dict(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = {"a": 1, "b": 2}
-        assert dml._get_data(data, "a") == 1
-
-    def test_get_data_list(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = [10, 20, 30]
-        assert dml._get_data(data, 1) == 20
-
-    def test_get_data_nested_json_string(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = {"a": '{"x": 1, "y": 2}'}
-        assert dml._get_data(data, "a") == {"x": 1, "y": 2}
-
-    def test_get_data_nested_string(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = {"a": "test"}
-        assert dml._get_data(data, "a") == "test"
-
-    def test_get_data_invalid_key(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = {"a": 1, "b": 2}
-        try:
-            dml._get_data(data, "c")
-        except TypeError as e:
-            assert str(e) == "Key 'c' does not exist in the column"
-
-    def test_get_data_invalid_index(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = [10, 20, 30]
-        try:
-            dml._get_data(data, 5)
-        except TypeError as e:
-            assert str(e) == "Index '5' out of bounds"
-
-    def test_get_data_non_dict_or_list(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        data = 42
-        try:
-            dml._get_data(data, "a")
-        except TypeError as e:
-            assert str(e) == "Changes must follow schema of the table"
-
-
-class TestDMLOperationsParseChangeKey:
-    def test_parse_change_key_simple(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        key = "a"
-        changes = {"b": 1}
-        parsed_key, parsed_path = dml._parse_change_key(key, changes)
-        assert parsed_key == "a"
-        assert parsed_path == {"b": 1}
-
-    def test_parse_change_key_nested(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        key = "a.b.c"
-        changes = {"d": 1}
-        parsed_key, parsed_path = dml._parse_change_key(key, changes)
-        assert parsed_key == "a"
-        assert parsed_path == {"b": {"c": {"d": 1}}}
-
-    def test_parse_change_key_with_list_index(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        key = "a[0].b"
-        changes = {"c": 2}
-        parsed_key, parsed_path = dml._parse_change_key(key, changes)
-        assert parsed_key == "a"
-        assert parsed_path == {0: {"b": {"c": 2}}}
-
-    def test_parse_change_key_nothing_parsed(self) -> None:
-        dml = DMLOperations(MagicMock(), MagicMock())
-        key = "a"
-        changes: dict[Any, Any] = {}
-        parsed_key, parsed_path = dml._parse_change_key(key, changes)
-        assert parsed_key == "a"
-        assert parsed_path == {}
-
-
 class TestDMLOperationsUpdateWhere:
     def test_update_where_invalid_change_event_reason(self) -> None:
         dml = DMLOperations(MagicMock(), MagicMock())
@@ -769,8 +833,8 @@ class TestDMLOperationsUpdateWhere:
         dml._validate_table_and_columns = MagicMock()  # type: ignore
         # Mock _get_tag_info to return None
         try:
-            with (patch("ssb_parquedit.dml.QueryOperations") as mock_query,):
-                mock_query._get_tag_info = MagicMock(return_value=None)
+            with (patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,):
+                mock_get_tag_info.return_value = None
                 dml.update_where(
                     table_name="test_table",
                     where="id = 1",
@@ -793,10 +857,8 @@ class TestDMLOperationsUpdateWhere:
                 None,  # ROLLBACK
             ]
         )
-        with (patch("ssb_parquedit.dml.QueryOperations") as mock_query,):
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+        with (patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,):
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
             dml.update_where(
                 table_name="test_table",
                 where="id = 1",
@@ -821,12 +883,10 @@ class TestDMLOperationsUpdateWhere:
         )
 
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
 
             dml.update_where(
                 table_name="test_table",
@@ -849,13 +909,11 @@ class TestDMLOperationsUpdateWhere:
         execute_mock.fetchone = MagicMock(return_value=[1])
         dml.conn.execute = execute_mock
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
             # Mock _get_tag_info to return some valid tag info
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
             with pytest.raises(ValueError, match="test_begin"):
                 dml.update_where(
                     table_name="test_table",
@@ -881,12 +939,10 @@ class TestDMLOperationsUpdateWhere:
         execute_mock.fetchone = MagicMock(return_value=[1])
         dml.conn.execute = execute_mock
         with (
-            patch("ssb_parquedit.dml.QueryOperations") as mock_query,
+            patch("ssb_parquedit.dml.get_table_tag_info") as mock_get_tag_info,
             patch("ssb_parquedit.dml.json.dumps", MagicMock(wraps=dumps_wrapper)),
         ):
-            mock_query._get_tag_info = MagicMock(
-                return_value={"product_name": "test_product"}
-            )
+            mock_get_tag_info.return_value = {"product_name": "test_product"}
             with pytest.raises(ValueError, match="test_begin"):
                 dml.update_where(
                     table_name="test_table",

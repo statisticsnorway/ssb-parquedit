@@ -47,6 +47,26 @@ class ParquEdit:
 
         return self._conn
 
+    def _ddl_operations(self) -> DDLOperations:
+        """Create DDL operations bound to this facade's connection and config."""
+        return DDLOperations(self._get_connection(), self._db_config)
+
+    def _dml_operations(self) -> DMLOperations:
+        """Create DML operations bound to this facade's connection and config."""
+        return DMLOperations(self._get_connection(), self._db_config)
+
+    def _query_operations(self) -> QueryOperations:
+        """Create query operations bound to this facade's connection and config."""
+        return QueryOperations(self._get_connection(), self._db_config)
+
+    def _maintenance_operations(self) -> MaintenanceOperations:
+        """Create maintenance operations bound to this facade's connection and config."""
+        return MaintenanceOperations(self._get_connection(), self._db_config)
+
+    def _catalog_export_import(self) -> CatalogExportImport:
+        """Create catalog backup operations bound to this facade's connection."""
+        return CatalogExportImport(self._get_connection(), self._db_config)
+
     def close(self) -> None:
         """Close the connection explicitly."""
         if self._conn is not None:
@@ -220,9 +240,8 @@ class ParquEdit:
             logger.error(msg)
             raise ValueError(msg)
 
-        conn = self._get_connection()
-        ddl = DDLOperations(conn, self._db_config)
-        dml = DMLOperations(conn)
+        ddl = self._ddl_operations()
+        dml = self._dml_operations()
 
         ddl.create_table(table_name, source, part_columns)
 
@@ -236,7 +255,9 @@ class ParquEdit:
             }
         )
 
-        conn.execute(f"COMMENT ON TABLE {table_name} IS '{tag_info}';")
+        self._get_connection().execute(
+            f"COMMENT ON TABLE {table_name} IS '{tag_info}';"
+        )
 
     def drop_table(self, table_name: str, cleanup: bool = False) -> None:
         """Drop a table from the DuckLake catalog.
@@ -259,9 +280,7 @@ class ParquEdit:
             >>> con.drop_table("my_table")             # History preserved
             >>> con.drop_table("my_table", cleanup=True) # Full deletion, history lost
         """
-        conn = self._get_connection()
-        ddl = DDLOperations(conn, self._db_config)
-        ddl.drop_table(table_name, cleanup=cleanup)
+        self._ddl_operations().drop_table(table_name, cleanup=cleanup)
 
     # ============ DML Operations ============
 
@@ -275,10 +294,7 @@ class ParquEdit:
             source: The data to insert. Can be a pandas or polars DataFrame, or a
                 string file path to a data file.
         """
-        conn = self._get_connection()
-
-        dml = DMLOperations(conn)
-        dml.insert_data(table_name, source)
+        self._dml_operations().insert_data(table_name, source)
 
     # ============ Query Operations ============
 
@@ -306,9 +322,7 @@ class ParquEdit:
         Returns:
             Any: Query results in the specified output format.
         """
-        conn = self._get_connection()
-        query = QueryOperations(conn)
-        return query.view(
+        return self._query_operations().view(
             table_name,
             where=where,
             limit=limit,
@@ -345,9 +359,7 @@ class ParquEdit:
         Returns:
             Any: Query results in the specified output format, as of the given time.
         """
-        conn = self._get_connection()
-        query = QueryOperations(conn)
-        return query.time_travel(
+        return self._query_operations().time_travel(
             table_name,
             at_time,
             where=where,
@@ -372,10 +384,7 @@ class ParquEdit:
         Returns:
             int: The number of rows in the table.
         """
-        conn = self._get_connection()
-
-        query = QueryOperations(conn)
-        return query.count(table_name, where)
+        return self._query_operations().count(table_name, where)
 
     def exists(self, table_name: str) -> bool:
         """Check if a table exists in the database.
@@ -386,10 +395,7 @@ class ParquEdit:
         Returns:
             bool: True if the table exists, False otherwise.
         """
-        conn = self._get_connection()
-
-        query = QueryOperations(conn)
-        return query.table_exists(table_name)
+        return self._query_operations().table_exists(table_name)
 
     def list_tables(self) -> list[str]:
         """List all tables in the current catalog.
@@ -397,10 +403,7 @@ class ParquEdit:
         Returns:
             list[str]: A list of table names in the catalog, sorted alphabetically.
         """
-        conn = self._get_connection()
-
-        query = QueryOperations(conn)
-        return query.list_tables()
+        return self._query_operations().list_tables()
 
     def edit(
         self,
@@ -419,10 +422,9 @@ class ParquEdit:
             change_event_reason: A short reason code describing the type of change event.
             change_comment: A human-readable comment describing the change.
         """
-        conn = self._get_connection()
-
-        dml = DMLOperations(conn, self._db_config)
-        dml.edit(table_name, rowid, changes, change_event_reason, change_comment)
+        self._dml_operations().edit(
+            table_name, rowid, changes, change_event_reason, change_comment
+        )
 
     def update_where(
         self,
@@ -442,10 +444,7 @@ class ParquEdit:
             change_event_reason: A short reason code describing the type of change event.
             change_comment: A human-readable comment describing the change.
         """
-        conn = self._get_connection()
-
-        dml = DMLOperations(conn, self._db_config)
-        dml.update_where(
+        self._dml_operations().update_where(
             table_name, where, changes, change_event_reason, change_comment
         )
 
@@ -468,10 +467,7 @@ class ParquEdit:
             script_id: The ID of the script making the updates.
             script_info: Additional information about the script. Eg function parameters
         """
-        conn = self._get_connection()
-
-        dml = DMLOperations(conn, self._db_config)
-        dml.update_bulk(
+        self._dml_operations().update_bulk(
             table_name,
             changes,
             change_event_reason,
@@ -503,10 +499,9 @@ class ParquEdit:
             change_event_reason: A short reason code describing the type of change event.
             change_comment: A human-readable comment describing the change.
         """
-        conn = self._get_connection()
-
-        dml = DMLOperations(conn, self._db_config)
-        dml.delete_row(table_name, where, change_event_reason, change_comment)
+        self._dml_operations().delete_row(
+            table_name, where, change_event_reason, change_comment
+        )
 
     def get_edits(self, table_name: str | None = None) -> pd.DataFrame:
         """Retrieve changelog entries from DuckLake snapshots.
@@ -524,9 +519,7 @@ class ParquEdit:
             including change_event_reason, changed_by, user_defined_id,
             old_values, new_values, and more.
         """
-        conn = self._get_connection()
-        query = QueryOperations(conn)
-        return query.get_edits(table_name)
+        return self._query_operations().get_edits(table_name)
 
     # ============ Maintenance Operations ============
 
@@ -541,9 +534,7 @@ class ParquEdit:
             table_name: Name of the table to flush.
 
         """
-        conn = self._get_connection()
-        maintenance = MaintenanceOperations(conn, self._db_config)
-        maintenance.flush_inlined_table(table_name)
+        self._maintenance_operations().flush_inlined_table(table_name)
 
     def merge_adjacent_files(self, table_name: str) -> None:
         """Compact a table's small Parquet files into fewer, larger ones.
@@ -556,9 +547,7 @@ class ParquEdit:
             table_name: Name of the table to compact.
 
         """
-        conn = self._get_connection()
-        maintenance = MaintenanceOperations(conn, self._db_config)
-        maintenance.merge_adjacent_files(table_name)
+        self._maintenance_operations().merge_adjacent_files(table_name)
 
     # ============ Export Catalog Operations ============
 
@@ -572,9 +561,7 @@ class ParquEdit:
         Returns:
             The full GCS path (including filename) of the exported backup file.
         """
-        conn = self._get_connection()
-        export = CatalogExportImport(conn, self._db_config)
-        return export.export_catalog(export_path)
+        return self._catalog_export_import().export_catalog(export_path)
 
     # ============ Import Catalog Operations ============
 
@@ -584,6 +571,4 @@ class ParquEdit:
         Args:
             backup_file_path: GCS path (with filename) to the backup-file to be imported
         """
-        conn = self._get_connection()
-        import_catalog = CatalogExportImport(conn, self._db_config)
-        import_catalog.import_catalog(backup_file_path)
+        self._catalog_export_import().import_catalog(backup_file_path)
