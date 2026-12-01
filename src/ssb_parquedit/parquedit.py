@@ -207,6 +207,7 @@ class ParquEdit:
         user_defined_id: list[str] | None = None,
         part_columns: list[str] | None = None,
         fill: bool = False,
+        inlining_row_limit: int | None = None,
     ) -> None:
         """Create a new table in the DuckLake catalog.
 
@@ -226,9 +227,14 @@ class ParquEdit:
             part_columns: Optional list of column names to partition the table by.
             fill: If True, inserts data from source into the table immediately
                 after creation. Defaults to False.
+            inlining_row_limit: Maximum number of rows per insert that are stored
+                in the metadata catalog instead of as Parquet files, for this
+                table only. ``0`` disables inlining. Defaults to None, which uses
+                the connection default (300).
 
         Raises:
-            ValueError: If product_name is None or empty.
+            ValueError: If product_name is None or empty, or inlining_row_limit
+                is not a non-negative integer.
         """
         if not product_name:
             msg = "'product_name' must have a value, please provide the valid product-name for your table"
@@ -240,10 +246,17 @@ class ParquEdit:
             logger.error(msg)
             raise ValueError(msg)
 
+       
+        if inlining_row_limit is not None:
+            DDLOperations.validate_inlining_row_limit(inlining_row_limit)
+
         ddl = self._ddl_operations()
         dml = self._dml_operations()
 
         ddl.create_table(table_name, source, part_columns)
+
+        if inlining_row_limit is not None:
+            ddl.set_inlining_row_limit(table_name, inlining_row_limit)
 
         if fill:
             dml.insert_data(table_name, source)
@@ -281,6 +294,30 @@ class ParquEdit:
             >>> con.drop_table("my_table", cleanup=True) # Full deletion, history lost
         """
         self._ddl_operations().drop_table(table_name, cleanup=cleanup)
+
+    def set_inlining_row_limit(self, table_name: str, limit: int | None) -> None:
+        """Set or reset the data inlining row limit for a single table.
+
+        Inserts with at most ``limit`` rows are stored in the metadata catalog
+        instead of as new Parquet files. The setting is stored in the catalog,
+        so it applies to all users, and overrides the connection default (300).
+
+        Args:
+            table_name: Name of the table.
+            limit: Maximum number of rows to inline per insert. ``0`` disables
+                inlining for the table. ``None`` removes the override so the
+                connection default applies again.
+
+        Example:
+            >>> # doctest: +SKIP
+            >>> con = ParquEdit()
+            >>> con.set_inlining_row_limit("big_table", 0)       # Always Parquet
+            >>> con.set_inlining_row_limit("small_edits", 5000)  # Inline more
+            >>> con.set_inlining_row_limit("small_edits", None)  # Back to default
+        """
+        conn = self._get_connection()
+        ddl = DDLOperations(conn, self._db_config)
+        ddl.set_inlining_row_limit(table_name, limit)
 
     # ============ DML Operations ============
 
