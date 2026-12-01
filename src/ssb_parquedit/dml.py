@@ -153,7 +153,6 @@ class DMLOperations:
 
         Raises:
             ValueError: If operation-specific details try to replace a shared field.
-            TypeError: If the metadata cannot be serialized as JSON.
         """
         envelope = {
             "change_type": change_type,

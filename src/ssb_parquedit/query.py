@@ -62,9 +62,6 @@ class QueryOperations:
         Returns:
             Data in the specified format (pandas DataFrame, polars DataFrame, or pyarrow Table).
 
-        Raises:
-            ValueError: If output_format is not "pandas", "polars", or "pyarrow".
-
         Example:
             >>> # doctest: +SKIP
             >>> # Simple view - first 5 rows as pandas DataFrame
@@ -131,9 +128,6 @@ class QueryOperations:
 
         Returns:
             Data in the specified format (pandas DataFrame, polars DataFrame, or pyarrow Table).
-
-        Raises:
-            ValueError: If output_format is not "pandas", "polars", or "pyarrow".
 
         Example:
             >>> # doctest: +SKIP
