@@ -52,6 +52,7 @@ Intended for single-table editing. Does not support primary- and foreign keys.
 - [Maintenance](#maintenance)
   - [Flush inlined data](#flush-inlined-data)
   - [Merge adjacent files](#merge-adjacent-files)
+  - [Inlining row limit per table](#inlining-row-limit-per-table)
   - [Export catalog](#export-catalog)
   - [Import catalog](#import-catalog)
 - [Advanced](#advanced)
@@ -82,27 +83,6 @@ Intended for single-table editing. Does not support primary- and foreign keys.
 - **Partition tables** by one or more columns
 - **Export/import catalog** back up the DuckLake metadata catalog to a DuckDB file on GCS and restore it later
 
-
----
-
-## Requirements
-
-- Python `>=3.12`
-- Access to a DaplaLab environment
-- A PostgreSQL instance reachable at `localhost` for DuckLake metadata storage
-- A GCS bucket following the naming convention `ssb-{team-name}-data-produkt-{environment}`
-
-### Python dependencies
-
-| Package    | Version              |
-|------------|----------------------|
-| `duckdb`   | `==2.0.1`            |
-| `pandas`   | `>=3.0.0, <4.0.0`   |
-| `polars`   | `>=1.38.1, <2.0.0`  |
-| `pyarrow`  | `>=23.0.1, <24.0.0` |
-| `gcsfs`    | `>=2026.1.0, <2027.0.0` |
-| `click`    | `>=8.0.1`            |
-| `tenacity` | `>=9.1.4,<10.0.0`    |
 
 ---
 
@@ -198,6 +178,7 @@ con.create_table(table_name="my_table_6",
 > - `product_name` is required and is stored as a comment on the table.
 > - `table_name` must be lowercase, start with a letter or underscore, contain only lowercase letters, numbers, and underscores, and be at most 20 characters.
 > - `user_defined_id` — a list of columns that together uniquely identify a row in a table, used to mimic a primary key.
+> - `inlining_row_limit` — optional per-table override of how many rows an insert can have and still be stored in the metadata catalog instead of as a Parquet file. `0` disables inlining. See [Inlining row limit per table](#inlining-row-limit-per-table).
 > - Column names must not exceed 63 bytes when UTF-8 encoded (PostgreSQL's identifier limit). Longer names — easy to hit with non-ASCII characters like `æ`/`ø`/`å`, which take 2 bytes each — raise a `ValueError` at table creation instead of silently corrupting the table later.
 
 ### Inserting data in an existing table
@@ -431,6 +412,23 @@ Merge adjacent files compacts a table’s small Parquet files into fewer, larger
 ```python
 # Merge adjacent files for table 'my_table'
 con.merge_adjacent_files(table_name="my_table")
+```
+
+### Inlining row limit per table
+Inserts with at most 300 rows are stored in the metadata catalog (inlined) instead of as new Parquet files. This avoids many small files for frequent small edits. The limit can be overridden per table, either when creating it or later. The setting is stored in the catalog, so it applies to all users of the table.
+```python
+# Never inline: every insert is written as Parquet (e.g. large tables loaded in big batches)
+con.create_table(table_name="big_table",
+                 source=df,
+                 product_name="my-product",
+                 user_defined_id=["id"],
+                 inlining_row_limit=0)
+
+# Change the limit for an existing table
+con.set_inlining_row_limit(table_name="small_edits", limit=5000)
+
+# Remove the override, so the default (300) applies again
+con.set_inlining_row_limit(table_name="small_edits", limit=None)
 ```
 
 ### Export catalog
