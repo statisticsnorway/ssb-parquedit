@@ -59,7 +59,8 @@ class QueryOperations:
 
         Args:
             table_name: Name of the table to view.
-            where: Filter condition(s).
+            where: Filter condition(s) as raw SQL. String values must use single
+                quotes, e.g. "name = 'Alice'"; double quotes denote identifiers.
             limit: Maximum number of rows to return. None returns all rows.
             offset: Number of rows to skip. Defaults to 0. Useful for pagination.
             columns: List of column names to select. None selects all columns (*).
@@ -126,7 +127,8 @@ class QueryOperations:
             table_name: Name of the table to view.
             at_time: Timestamp identifying the snapshot to query, formatted as
                 "YYYY-MM-DD HH:MM:SS" (e.g. "2026-09-26 00:00:00").
-            where: Filter condition(s).
+            where: Filter condition(s) as raw SQL. String values must use single
+                quotes, e.g. "name = 'Alice'"; double quotes denote identifiers.
             limit: Maximum number of rows to return. None returns all rows.
             offset: Number of rows to skip. Defaults to 0. Useful for pagination.
             columns: List of column names to select. None selects all columns (*).
