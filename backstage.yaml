@@ -1,0 +1,19 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: ssb-parquedit
+  title: SSB Parquedit
+  description: |
+    Python-package for manual editing on DaplaLab.
+  tags:
+    - python
+    - project
+    - template
+  annotations:
+    github.com/project-slug: statisticsnorway/ssb-parquedit
+spec:
+  type: library
+  owner: dapla-ffunk-developers
+  lifecycle: production
+  dependsOn:
+    - component:ssb-project-template
