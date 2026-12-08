@@ -42,8 +42,8 @@ class TestParquEditLocalWithGCSData(unittest.TestCase):
         catalog_path = "/test/test"
         catalog_name = None
         with (
-            patch("ssb_parquedit.local_backup.duckdb"),
-            patch("ssb_parquedit.local_backup.gcsfs"),
+            patch("ssb_parquedit.local_backup.connect"),
+            patch("ssb_parquedit.local_backup.DuckDBGCSFileSystem"),
             self.assertRaises(AssertionError),
         ):
             ParquEdit.local_with_gcs_data(catalog_path, catalog_name)  # type: ignore
@@ -52,8 +52,8 @@ class TestParquEditLocalWithGCSData(unittest.TestCase):
         catalog_path = "/test/test"
         catalog_name = "some"
         with (
-            patch("ssb_parquedit.local_backup.duckdb"),
-            patch("ssb_parquedit.local_backup.gcsfs"),
+            patch("ssb_parquedit.local_backup.connect"),
+            patch("ssb_parquedit.local_backup.DuckDBGCSFileSystem"),
         ):
             pe = ParquEdit.local_with_gcs_data(catalog_path, catalog_name)
             self.assertEqual(
@@ -266,6 +266,62 @@ class TestMergeAdjacentFiles:
         table_name = "INVALID"
         with pytest.raises(ValueError):
             pe.merge_adjacent_files(table_name)
+
+
+def _parquet_file_count(pe: ParquEdit, table_name: str) -> int:
+    conn = pe._get_connection()  # pyright: ignore[reportPrivateUsage]
+    rows = conn.sql(
+        f"SELECT count(*) FROM ducklake_list_files('test_catalog', '{table_name}')"
+    ).fetchall()
+    return int(rows[0][0])
+
+
+class TestInliningRowLimit:
+    """Default limit is 300, so 10 rows are inlined unless the table overrides it."""
+
+    df = pd.DataFrame({"id": range(10), "name": ["x"] * 10})
+
+    def test_create_table_with_limit_zero_writes_parquet(self, pe: ParquEdit) -> None:
+        pe.create_table(
+            "t",
+            self.df,
+            product_name="p",
+            user_defined_id=["id"],
+            fill=True,
+            inlining_row_limit=0,
+        )
+        assert _parquet_file_count(pe, "t") == 1
+
+    def test_create_table_without_limit_inlines(self, pe: ParquEdit) -> None:
+        pe.create_table(
+            "t", self.df, product_name="p", user_defined_id=["id"], fill=True
+        )
+        assert _parquet_file_count(pe, "t") == 0
+
+    def test_set_and_reset_limit(self, pe: ParquEdit) -> None:
+        pe.create_table("t", self.df, product_name="p", user_defined_id=["id"])
+        pe.set_inlining_row_limit("t", 0)
+        pe.insert_data("t", self.df)
+        assert _parquet_file_count(pe, "t") == 1
+
+        pe.set_inlining_row_limit("t", None)
+        pe.insert_data("t", self.df.assign(id=self.df["id"] + 10))
+        assert _parquet_file_count(pe, "t") == 1
+        assert pe.count("t") == 20
+
+    @pytest.mark.parametrize("limit", [-1, 1.5, True])
+    def test_invalid_limit_raises_before_table_is_created(
+        self, pe: ParquEdit, limit: object
+    ) -> None:
+        with pytest.raises(ValueError, match="non-negative integer"):
+            pe.create_table(
+                "t",
+                self.df,
+                product_name="p",
+                user_defined_id=["id"],
+                inlining_row_limit=limit,  # type: ignore[arg-type]
+            )
+        assert not pe.exists("t")
 
 
 class TestExportCatalog:

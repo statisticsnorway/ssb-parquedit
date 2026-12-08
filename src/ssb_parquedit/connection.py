@@ -4,11 +4,56 @@ import logging
 from typing import Any
 
 import duckdb
+import duckdb_core_ext_ducklake
 import gcsfs
 
 logger = logging.getLogger(__name__)
 
 _CLOSED_MSG = "Connection is closed."
+
+
+class DuckDBGCSFileSystem(gcsfs.GCSFileSystem):  # type: ignore[misc]
+    """GCS filesystem tuned for registration with DuckDB.
+
+    DuckDB opens files through ``fs.open(path, mode)`` and issues its own
+    large range reads (Parquet footers and column chunks), so extra caching in
+    fsspec only adds bytes. Since gcsfs 2026 the default ``cache_type`` is
+    ``"adaptive"``, which starts a background prefetch task per opened file.
+    These tasks speculatively download data DuckDB never asks for and are
+    often left pending when DuckDB closes the file, producing
+    ``Task was destroyed but it is pending!`` warnings. Defaulting to
+    ``cache_type="none"`` avoids both.
+    """
+
+    def _open(self, path: str, mode: str = "rb", **kwargs: Any) -> Any:
+        kwargs.setdefault("cache_type", "none")
+        return super()._open(path, mode, **kwargs)
+
+
+def connect(extensions: tuple[str, ...] = ()) -> duckdb.DuckDBPyConnection:
+    """Open a DuckDB connection and load extensions installed from PyPI.
+
+    Extensions come from the ``duckdb-core-ext-*`` packages, which place their
+    binaries in ``site-packages/.duckdb_extensions``. The ``duckdb`` Python
+    module does not search that directory by itself, so it is passed in via
+    ``extension_directories``. Extensions are loaded explicitly, since
+    autoloading only checks the first directory and would otherwise try to
+    download them.
+
+    Args:
+        extensions: Extension names to load, e.g. ``("ducklake", "postgres")``.
+
+    Returns:
+        A DuckDB connection with the given extensions loaded.
+    """
+    conn = duckdb.connect(
+        config={
+            "extension_directories": [duckdb_core_ext_ducklake.get_extensions_dir()]
+        }
+    )
+    for ext in extensions:
+        conn.sql(f"LOAD {ext}")
+    return conn
 
 
 class DuckDBConnection:
@@ -37,8 +82,8 @@ class DuckDBConnection:
     def __init__(self, db_config: dict[str, str]) -> None:
         """Initialize DuckDB connection with DuckLake catalog.
 
-        Creates a new DuckDB connection, registers the GCS filesystem,
-        installs and loads required extensions, and attaches the DuckLake
+        Creates a new DuckDB connection, loads the required extensions,
+        registers the GCS filesystem, and attaches the DuckLake
         catalog backed by PostgreSQL.
 
         Args:
@@ -46,19 +91,16 @@ class DuckDBConnection:
 
                 - ``dbname``: PostgreSQL database name.
                 - ``dbuser``: PostgreSQL user.
+                - ``host``: PostgreSQL host.
+                - ``port_number``: PostgreSQL port.
                 - ``catalog_name``: Name of the DuckLake catalog to attach.
                 - ``data_path``: GCS path for data storage (e.g. ``gs://bucket/path``).
                 - ``metadata_schema``: PostgreSQL schema for DuckLake metadata.
+
         """
-        self._conn = duckdb.connect()
+        self._conn = connect(("httpfs", "ducklake", "postgres"))
 
-        fs = gcsfs.GCSFileSystem()
-
-        self._conn.register_filesystem(fs)
-
-        for ext in ("ducklake", "postgres"):
-            self._conn.sql(f"INSTALL {ext}")
-            self._conn.sql(f"LOAD {ext}")
+        self._conn.register_filesystem(DuckDBGCSFileSystem())
 
         self._conn.sql(f"""
             ATTACH 'ducklake:postgres:
@@ -69,8 +111,7 @@ class DuckDBConnection:
             ' AS {db_config["catalog_name"]}
             (DATA_PATH '{db_config["data_path"]}',
             METADATA_SCHEMA {db_config["metadata_schema"]},
-            DATA_INLINING_ROW_LIMIT 300,
-            AUTOMATIC_MIGRATION TRUE);
+            DATA_INLINING_ROW_LIMIT 300);
             """)
         self._conn.sql(f"USE {db_config['catalog_name']}")
 
@@ -106,7 +147,7 @@ class DuckDBConnection:
             return self._conn.execute(sql, parameters)
         return self._conn.execute(sql)
 
-    def sql(self, query: str) -> Any:
+    def sql(self, query: str, parameters: list[Any] | None = None) -> Any:
         """Execute a SQL query.
 
         Equivalent to ``execute`` but uses DuckDB's ``sql`` method, which
@@ -115,6 +156,7 @@ class DuckDBConnection:
 
         Args:
             query: SQL query to execute.
+            parameters: Optional list of parameters for parameterized queries.
 
         Returns:
             DuckDB relation containing the query results.
@@ -129,6 +171,8 @@ class DuckDBConnection:
         if self._conn is None:
             logger.error(_CLOSED_MSG)
             raise RuntimeError(_CLOSED_MSG)
+        if parameters is not None:
+            return self._conn.sql(query, params=parameters)
         return self._conn.sql(query)
 
     def register(self, name: str, obj: Any) -> None:

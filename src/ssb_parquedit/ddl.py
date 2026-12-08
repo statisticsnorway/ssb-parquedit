@@ -371,6 +371,49 @@ class DDLOperations:
         ddl = SchemaUtils.jsonschema_to_duckdb(schema, table_name)
         self.conn.execute(ddl)
 
+    def set_inlining_row_limit(self, table_name: str, limit: int | None) -> None:
+        """Set or reset the data inlining row limit for a single table.
+
+        Inserts with at most ``limit`` rows are stored in the metadata catalog
+        instead of as new Parquet files. The setting is stored in the catalog
+        and overrides the connection-wide ``DATA_INLINING_ROW_LIMIT``.
+
+        Args:
+            table_name: Name of the table.
+            limit: Maximum number of rows to inline per insert. ``0`` disables
+                inlining for the table. ``None`` removes the table override so
+                the connection default applies again.
+        """
+        SchemaUtils.validate_table_name(table_name)
+
+        if limit is None:
+            self.conn.execute(
+                f"ALTER TABLE {table_name} RESET (data_inlining_row_limit)"
+            )
+            logger.info("Reset inlining row limit for table '%s'", table_name)
+            return
+
+        self.validate_inlining_row_limit(limit)
+        self.conn.execute(
+            f"ALTER TABLE {table_name} SET (data_inlining_row_limit = {limit})"
+        )
+        logger.info("Set inlining row limit for table '%s' to %d", table_name, limit)
+
+    @staticmethod
+    def validate_inlining_row_limit(limit: int) -> None:
+        """Check that an inlining row limit is a non-negative integer.
+
+        Args:
+            limit: The limit to check.
+
+        Raises:
+            ValueError: If limit is not a non-negative integer.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            msg = f"inlining row limit must be a non-negative integer, got {limit!r}"
+            logger.error(msg)
+            raise ValueError(msg)
+
     def _add_table_partition(self, table_name: str, part_columns: list[str]) -> None:
         """Configure partitioning for a table.
 
