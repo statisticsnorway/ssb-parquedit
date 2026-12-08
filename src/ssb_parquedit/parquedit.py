@@ -246,7 +246,6 @@ class ParquEdit:
             logger.error(msg)
             raise ValueError(msg)
 
-       
         if inlining_row_limit is not None:
             DDLOperations.validate_inlining_row_limit(inlining_row_limit)
 
