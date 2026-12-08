@@ -348,7 +348,9 @@ class ParquEdit:
 
         Args:
             table_name: The name of the table to query.
-            where: Optional SQL WHERE clause to filter results. Defaults to None.
+            where: Optional raw SQL WHERE clause to filter results. String values
+                must use single quotes, e.g. "name = 'Alice'"; double quotes
+                denote identifiers. Defaults to None.
             limit: Maximum number of rows to return. Defaults to None.
             offset: Number of rows to skip before returning results. Defaults to 0.
             columns: List of column names to include. Defaults to None, which returns all columns.
@@ -385,7 +387,9 @@ class ParquEdit:
             table_name: The name of the table to query.
             at_time: Timestamp identifying the snapshot to query, formatted as
                 "YYYY-MM-DD HH:MM:SS" (e.g. "2026-09-26 00:00:00").
-            where: Optional SQL WHERE clause to filter results. Defaults to None.
+            where: Optional raw SQL WHERE clause to filter results. String values
+                must use single quotes, e.g. "name = 'Alice'"; double quotes
+                denote identifiers. Defaults to None.
             limit: Maximum number of rows to return. Defaults to None.
             offset: Number of rows to skip before returning results. Defaults to 0.
             columns: List of column names to include. Defaults to None, which returns all columns.
