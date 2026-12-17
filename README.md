@@ -442,7 +442,7 @@ backup_path = con.export_catalog(export_path="gs://bucket/backups")
 ```
 
 ### Import catalog
-`import_catalog()` restores the DuckLake metadata catalog from a backup file produced by `export_catalog()`. For every table found in the backup, existing rows in the catalog are deleted and replaced with the backed-up rows.
+`import_catalog()` restores the DuckLake metadata catalog from a backup file produced by `export_catalog()`. Backups from an older DuckLake version (such as 1.0 backups from the old PostgreSQL catalog) are migrated to the catalog's version first. The metadata schema on the kvekk server is then made to mirror the backup: existing rows are replaced with the backed-up rows, tables only in the backup are created, and tables not in the backup are dropped. Create a new `ParquEdit` instance after importing, since an open connection keeps the catalog state from before the import.
 ```python
 # Restore the catalog from a backup file
 con.import_catalog(backup_file_path="gs://bucket/backups/20250101_120000_my_schema.duckdb")

@@ -3,6 +3,7 @@
 import datetime
 import logging
 import os
+import shutil
 import tempfile
 from typing import Any
 
@@ -129,17 +130,24 @@ class CatalogExportImport:
     def import_catalog(self, backup_file_path: str) -> None:
         """Import the DuckLake metadata catalog from a DuckDB backup file.
 
-        Attaches the kvekk (Quack) server holding the catalog and the DuckDB
-        backup file, then replaces the contents of every matching table in
-        the catalog by deleting its existing rows and inserting the
-        backed-up rows in their place.
+        Downloads the backup to a temporary file and, if its DuckLake version
+        differs from the catalog on the kvekk (Quack) server, migrates the
+        copy first (e.g. a 1.0 backup from the old PostgreSQL catalog into a
+        1.1 catalog). The metadata schema on the server is then made to
+        mirror the backup: rows of shared tables are replaced, tables only in
+        the backup (such as inlined data tables) are created, and tables only
+        on the server are dropped.
+
+        Reconnect after importing, since the current connection caches the
+        catalog state from before the import.
 
         Args:
-            backup_file_path: Path to the DuckDB backup file to restore from
-                (as produced by ``export_catalog``).
+            backup_file_path: GCS or local path to the DuckDB backup file to
+                restore from (as produced by ``export_catalog``).
 
         Raises:
-            RuntimeError: If ``db_config`` is not initialized.
+            RuntimeError: If ``db_config`` is not initialized, or the backup's
+                DuckLake version cannot be migrated to the catalog's version.
             Exception: If the import fails, the transaction is rolled back and
                 the original exception is re-raised.
         """
@@ -151,39 +159,105 @@ class CatalogExportImport:
 
         logger.info("Starting catalog import from '%s'", backup_file_path)
 
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            local_backup = os.path.join(tmp_dir, "backup.duckdb")
+            self._download_backup(backup_file_path, local_backup)
+
+            self.conn.sql(f"ATTACH 'quack:{host}' AS restore_db (DISABLE_SSL TRUE);")
+            try:
+                self._attach_backup(local_backup, schema)
+                self._replace_catalog_tables(schema)
+                self.conn.sql("DETACH from_backup;")
+            finally:
+                self.conn.sql("DETACH restore_db;")
+
+        logger.info("Catalog import complete from '%s'", backup_file_path)
+
+    @staticmethod
+    def _download_backup(backup_file_path: str, local_path: str) -> None:
+        """Copy the backup file to a local path, so it can be migrated."""
+        if backup_file_path.startswith("gs://"):
+            gcsfs.GCSFileSystem().get(backup_file_path, local_path)
+        else:
+            shutil.copyfile(backup_file_path, local_path)
+
+    def _catalog_version(self, database: str, schema: str) -> str | None:
+        """Return the DuckLake format version of the metadata in ``database``."""
+        rows = self.conn.sql(f"""
+            SELECT value FROM {database}.{schema}.ducklake_metadata
+            WHERE key = 'version'
+        """).fetchall()
+        return str(rows[0][0]) if rows else None
+
+    def _attach_backup(self, local_backup: str, schema: str) -> None:
+        """Attach the local backup as ``from_backup``, migrated to the catalog's version."""
+        self.conn.sql(f"ATTACH 'duckdb:{local_backup}' AS from_backup;")
+
+        target_version = self._catalog_version("restore_db", schema)
+        backup_version = self._catalog_version("from_backup", schema)
+        if backup_version == target_version:
+            return
+
+        logger.info(
+            "Migrating backup from DuckLake %s to %s", backup_version, target_version
+        )
+        self.conn.sql("DETACH from_backup;")
+        self.conn.sql(f"""
+            ATTACH 'ducklake:{local_backup}' AS backup_migration
+            (METADATA_SCHEMA {schema}, AUTOMATIC_MIGRATION TRUE);
+        """)
+        self.conn.sql("DETACH backup_migration;")
+        self.conn.sql(f"ATTACH 'duckdb:{local_backup}' AS from_backup;")
+
+        backup_version = self._catalog_version("from_backup", schema)
+        if backup_version != target_version:
+            self.conn.sql("DETACH from_backup;")
+            msg = (
+                f"Cannot import a DuckLake {backup_version} backup into a "
+                f"DuckLake {target_version} catalog"
+            )
+            logger.error(msg)
+            raise RuntimeError(msg)
+
+    def _list_tables(self, database: str, schema: str) -> set[str]:
+        """Return the names of the tables in ``database.schema``."""
+        rows = self.conn.sql(f"""
+            SELECT table_name
+            FROM duckdb_tables()
+            WHERE database_name = '{database}'
+            AND schema_name = '{schema}'
+        """).fetchall()
+        return {table_name for (table_name,) in rows}
+
+    def _replace_catalog_tables(self, schema: str) -> None:
+        """Make ``restore_db.schema`` mirror ``from_backup.schema`` in one transaction."""
+        backup_tables = self._list_tables("from_backup", schema)
+        target_tables = self._list_tables("restore_db", schema)
+
         try:
             self.conn.sql("BEGIN")
 
-            self.conn.sql(f"ATTACH 'quack:{host}' AS restore_db (DISABLE_SSL TRUE);")
-            self.conn.sql(f"ATTACH 'duckdb:{backup_file_path}' AS from_backup;")
-
-            backup_tables = self.conn.sql("""
-                SELECT table_name
-                FROM duckdb_tables()
-                WHERE database_name = 'from_backup'
-            """).fetchall()
-
-            for (table_name,) in backup_tables:
+            for table_name in sorted(backup_tables):
                 logger.debug("Copying %s.%s ...", schema, table_name)
+                if table_name in target_tables:
+                    self.conn.sql(f"""
+                        DELETE FROM restore_db.{schema}.{table_name}
+                    """)
+                    self.conn.sql(f"""
+                        INSERT INTO restore_db.{schema}.{table_name} BY NAME
+                        SELECT * FROM from_backup.{schema}.{table_name}
+                    """)
+                else:
+                    self.conn.sql(f"""
+                        CREATE TABLE restore_db.{schema}.{table_name} AS
+                        SELECT * FROM from_backup.{schema}.{table_name}
+                    """)
 
-                self.conn.sql(f"""
-                    DELETE FROM restore_db.{schema}.{table_name}
-                """)
-                self.conn.sql(f"""
-                    INSERT INTO restore_db.{schema}.{table_name}
-                    SELECT * FROM from_backup.{schema}.{table_name}
-                """)
-
-            logger.info(
-                "Catalog import complete: %d table(s) restored from '%s'",
-                len(backup_tables),
-                backup_file_path,
-            )
+            for table_name in sorted(target_tables - backup_tables):
+                logger.debug("Dropping %s.%s ...", schema, table_name)
+                self.conn.sql(f"DROP TABLE restore_db.{schema}.{table_name}")
 
             self.conn.sql("COMMIT")
-
-            self.conn.sql("DETACH from_backup;")
-            self.conn.sql("DETACH restore_db;")
 
         except Exception:
             try:
@@ -191,3 +265,5 @@ class CatalogExportImport:
             except Exception:
                 pass  # transaction already rolled back by DuckDB
             raise
+
+        logger.info("Restored %d table(s)", len(backup_tables))
