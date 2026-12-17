@@ -35,8 +35,8 @@ class CatalogExportImport:
         """Export the DuckLake metadata catalog to GCS as a DuckDB backup file.
 
         Flushes and merges inlined data for every table in the catalog, then
-        copies all tables from the PostgreSQL-backed catalog schema into a
-        local DuckDB file, which is uploaded to GCS.
+        copies all tables from the catalog schema on the kvekk (Quack) server
+        into a local DuckDB file, which is uploaded to GCS.
 
         Args:
             export_path: GCS path (without filename) to upload the backup to.
@@ -67,12 +67,7 @@ class CatalogExportImport:
             maintenance.merge_adjacent_files(table)
 
         schema = f"{self.db_config['metadata_schema']}"
-        db = f"{self.db_config['dbname']}"
-        user = f"{self.db_config['dbuser']}"
-        host = f"{self.db_config['host']}"
-        pg_connection_string = (
-            f"dbname={db} user={user} host={host} port={self.db_config['port_number']}"
-        )
+        host = self.db_config["host"]
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_file_name = f"{timestamp}_{schema}.duckdb"
         remote_path = f"{export_path}/{backup_file_name}"
@@ -83,8 +78,9 @@ class CatalogExportImport:
             try:
                 self.conn.sql("BEGIN")
 
+                # Quack does not support READ_ONLY attaches.
                 self.conn.sql(
-                    f"ATTACH 'postgres:{pg_connection_string}' AS catalog_db (READ_ONLY);"
+                    f"ATTACH 'quack:{host}' AS catalog_db (DISABLE_SSL TRUE);"
                 )
                 self.conn.sql(f"ATTACH 'duckdb:{backup_file}' AS backup;")
 
@@ -92,8 +88,9 @@ class CatalogExportImport:
 
                 meta_db_tables = self.conn.sql(f"""
                     SELECT table_name
-                    FROM catalog_db.information_schema.tables
-                    WHERE table_schema = '{schema}'
+                    FROM duckdb_tables()
+                    WHERE database_name = 'catalog_db'
+                    AND schema_name = '{schema}'
                 """).fetchall()
 
                 for (table_name,) in meta_db_tables:
@@ -132,7 +129,7 @@ class CatalogExportImport:
     def import_catalog(self, backup_file_path: str) -> None:
         """Import the DuckLake metadata catalog from a DuckDB backup file.
 
-        Attaches the PostgreSQL-backed catalog schema and the local DuckDB
+        Attaches the kvekk (Quack) server holding the catalog and the DuckDB
         backup file, then replaces the contents of every matching table in
         the catalog by deleting its existing rows and inserting the
         backed-up rows in their place.
@@ -150,19 +147,14 @@ class CatalogExportImport:
             raise RuntimeError("db_config is not initialized")
 
         schema = f"{self.db_config['metadata_schema']}"
-        db = f"{self.db_config['dbname']}"
-        user = f"{self.db_config['dbuser']}"
-        host = f"{self.db_config['host']}"
-        pg_connection_string = (
-            f"dbname={db} user={user} host={host} port={self.db_config['port_number']}"
-        )
+        host = self.db_config["host"]
 
         logger.info("Starting catalog import from '%s'", backup_file_path)
 
         try:
             self.conn.sql("BEGIN")
 
-            self.conn.sql(f"ATTACH 'postgres:{pg_connection_string}' AS restore_db;")
+            self.conn.sql(f"ATTACH 'quack:{host}' AS restore_db (DISABLE_SSL TRUE);")
             self.conn.sql(f"ATTACH 'duckdb:{backup_file_path}' AS from_backup;")
 
             backup_tables = self.conn.sql("""

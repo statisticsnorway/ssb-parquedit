@@ -606,7 +606,7 @@ class ParquEdit:
     # ============ Import Catalog Operations ============
 
     def import_catalog(self, backup_file_path: str) -> None:
-        """Import a DuckDB backup file from GCS to the metadata catalog in Postgres.
+        """Import a DuckDB backup file from GCS to the metadata catalog on the kvekk server.
 
         Args:
             backup_file_path: GCS path (with filename) to the backup-file to be imported

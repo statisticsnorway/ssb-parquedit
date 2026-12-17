@@ -1,4 +1,4 @@
-"""Unit tests for CatalogExportImport — mocks DuckDB/Postgres/GCS to test logic branches."""
+"""Unit tests for CatalogExportImport — mocks DuckDB/Quack/GCS to test logic branches."""
 
 import datetime
 import os
@@ -17,13 +17,10 @@ from ssb_parquedit.local import LocalDuckDBConnection
 from ssb_parquedit.maintenance import MaintenanceOperations
 
 DB_CONFIG = {
-    "dbname": "metadata",
-    "dbuser": "postgres",
+    "host": "team-x.kvekk.svc.cluster.local",
     "data_path": "gs://bucket/data",
     "catalog_name": "test_catalog",
     "metadata_schema": "my_schema",
-    "port_number": "5432",
-    "host": "localhost",
 }
 
 
@@ -98,7 +95,10 @@ class TestExportCatalogHappyPath:
 
         calls = _sql_calls(mock_conn)
         assert calls[0] == "BEGIN"
-        assert "ATTACH 'postgres:" in calls[1]
+        assert (
+            calls[1]
+            == "ATTACH 'quack:team-x.kvekk.svc.cluster.local' AS catalog_db (DISABLE_SSL TRUE);"
+        )
         assert "ATTACH 'duckdb:" in calls[2]
         assert "CREATE SCHEMA IF NOT EXISTS backup.my_schema" in calls[3]
         assert "COMMIT" in calls[-3]
@@ -243,7 +243,10 @@ class TestImportCatalogHappyPath:
 
         calls = _sql_calls(mock_conn)
         assert calls[0] == "BEGIN"
-        assert "ATTACH 'postgres:" in calls[1]
+        assert (
+            calls[1]
+            == "ATTACH 'quack:team-x.kvekk.svc.cluster.local' AS restore_db (DISABLE_SSL TRUE);"
+        )
         assert "ATTACH 'duckdb:/tmp/backup.duckdb'" in calls[2]
         assert "COMMIT" in calls[-3]
         assert "DETACH from_backup;" in calls[-2]

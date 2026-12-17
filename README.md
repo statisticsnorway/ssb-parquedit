@@ -69,7 +69,7 @@ Intended for single-table editing. Does not support primary- and foreign keys.
 ## Features
 
 - **Auto-configuration** — reads Dapla environment variables to build connection config automatically
-- **DuckLake catalog integration** — metadata stored in PostgreSQL, data stored in GCS
+- **DuckLake catalog integration** — metadata stored on the team's kvekk (DuckDB Quack) server, data stored in GCS
 - **Create tables** from a pandas or polars DataFrame, a JSON Schema dict, or an existing GCS Parquet file
 - **Insert data** from a pandas or polars DataFrame or a `gs://` Parquet path — rows are automatically assigned a unique `rowid` within a table
 - **Edit data** - Update value(s) in a single row by its rowid.
@@ -97,7 +97,7 @@ poetry add ssb-parquedit
 
 ### Basic setup
 
-`ParquEdit` reads its connection configuration automatically from Dapla-environment variables.
+`ParquEdit` reads its connection configuration automatically from Dapla-environment variables. It connects to the DuckLake metadata catalog on your team's kvekk server (`{team}.kvekk.svc.cluster.local`), authenticating with your personal Dapla Lab token (fetched via `dapla-auth-client`).
 ```python
 from ssb_parquedit import ParquEdit
 
@@ -432,7 +432,7 @@ con.set_inlining_row_limit(table_name="small_edits", limit=None)
 ```
 
 ### Export catalog
-`export_catalog()` backs up the DuckLake metadata catalog. It flushes and merges inlined data for every table, then copies all tables from the PostgreSQL-backed catalog schema into a DuckDB file, which is uploaded to GCS. Returns the full GCS path (including filename) of the exported backup file.
+`export_catalog()` backs up the DuckLake metadata catalog. It flushes and merges inlined data for every table, then copies all tables from the catalog schema on the kvekk server into a DuckDB file, which is uploaded to GCS. Returns the full GCS path (including filename) of the exported backup file.
 ```python
 # Export using the default path ({data_path}/catalog-export)
 backup_path = con.export_catalog()
@@ -471,13 +471,13 @@ table = ibis_conn.table("my_table_1")
 
 
 ### Setting up local connection
-Create a ParquEdit instance backed by a persistent local SQLite catalog. Useful for local development and testing without GCS or PostgreSQL access. The catalog and data files are stored at ``path`` and persist across sessions. The directory is created if it does not already exist.
+Create a ParquEdit instance backed by a persistent local SQLite catalog. Useful for local development and testing without GCS or kvekk access. The catalog and data files are stored at ``path`` and persist across sessions. The directory is created if it does not already exist.
 ```python
 con = ParquEdit().local(path="/home/onyxia/work/")
 ```
 
 ### Restoring a local catalog backup with GCS data
-`ParquEdit.local_with_gcs_data()` attaches a local DuckDB catalog file (e.g. one produced by [`export_catalog()`](#export-catalog)) while the actual Parquet data still lives on GCS. Useful for inspecting or restoring from a DuckLake catalog backup without needing a live PostgreSQL connection. Must be used in DaplaLab to get access to GCS-buckets.
+`ParquEdit.local_with_gcs_data()` attaches a local DuckDB catalog file (e.g. one produced by [`export_catalog()`](#export-catalog)) while the actual Parquet data still lives on GCS. Useful for inspecting or restoring from a DuckLake catalog backup without needing a live connection to the kvekk server. Must be used in DaplaLab to get access to GCS-buckets.
 ```python
 con = ParquEdit.local_with_gcs_data(catalog_path="localcopy.duckdb")
 ```

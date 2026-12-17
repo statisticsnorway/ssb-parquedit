@@ -77,13 +77,10 @@ class TestConnectionHappyPath:
 
 # ── DuckDBConnection ───────────────────────────────────────────────────────────────
 DB_CONFIG = {
-    "dbname": "metadata",
-    "dbuser": "postgres",
+    "host": "team-x.kvekk.svc.cluster.local",
     "data_path": "gs://bucket/data",
     "catalog_name": "test_catalog",
     "metadata_schema": "my_schema",
-    "port_number": "5432",
-    "host": "localhost",
 }
 
 
@@ -93,31 +90,46 @@ def _sql_calls(mock_conn: MagicMock) -> list[str]:
 
 
 class TestDuckDBconnection:
+    @patch("ssb_parquedit.connection.get_kvekk_token", return_value="tok'en")
     @patch("ssb_parquedit.connection.DuckDBGCSFileSystem")
     @patch("ssb_parquedit.connection.duckdb.connect")
-    def test_init(self, mock_connect: MagicMock, _mock_gcsf: MagicMock) -> None:
+    def test_init(
+        self, mock_connect: MagicMock, _mock_gcsf: MagicMock, _mock_token: MagicMock
+    ) -> None:
         db_config = DB_CONFIG
         mock_conn = MagicMock()
         mock_connect.return_value = mock_conn
         DuckDBConnection(db_config)
         calls = _sql_calls(mock_conn)
         assert mock_connect.call_args.kwargs["config"]["extension_directories"]
-        for ext in ("httpfs", "ducklake", "postgres"):
+        for ext in ("httpfs", "ducklake", "quack"):
             assert f"LOAD {ext}" in calls
         assert not any("INSTALL" in c for c in calls)
 
+        assert (
+            "CREATE SECRET kvekk (TYPE quack, TOKEN 'tok''en', "
+            f"SCOPE 'quack:{db_config['host']}')"
+        ) in calls
         assert f"""
-            ATTACH 'ducklake:postgres:
-                dbname={db_config["dbname"]}
-                user={db_config["dbuser"]}
-                host={db_config["host"]}
-                port={db_config["port_number"]}
-            ' AS {db_config["catalog_name"]}
+            ATTACH 'ducklake:quack:{db_config["host"]}' AS {db_config["catalog_name"]}
             (DATA_PATH '{db_config["data_path"]}',
             METADATA_SCHEMA {db_config["metadata_schema"]},
-            DATA_INLINING_ROW_LIMIT 300);
+            DATA_INLINING_ROW_LIMIT 300,
+            META_DISABLE_SSL TRUE);
             """ in calls
         assert f"USE {db_config['catalog_name']}" in calls
+
+    @patch("ssb_parquedit.connection.get_kvekk_token")
+    @patch("ssb_parquedit.connection.DuckDBGCSFileSystem")
+    @patch("ssb_parquedit.connection.duckdb.connect")
+    def test_token_in_config_skips_fetch(
+        self, mock_connect: MagicMock, _mock_gcsf: MagicMock, mock_token: MagicMock
+    ) -> None:
+        mock_conn = MagicMock()
+        mock_connect.return_value = mock_conn
+        DuckDBConnection({**DB_CONFIG, "token": "given"})
+        mock_token.assert_not_called()
+        assert any("TOKEN 'given'" in c for c in _sql_calls(mock_conn))
 
 
 class TestDuckDBGCSFileSystem:

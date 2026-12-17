@@ -1,6 +1,8 @@
 import logging
 import os
 
+from dapla_auth_client import AuthClient
+
 logger = logging.getLogger(__name__)
 
 
@@ -58,14 +60,24 @@ def get_dapla_environment() -> str:
     return environment
 
 
-def get_port_number() -> str:
-    """Retrieves the portnumber for Parquedits Postgres-instance.
+def get_kvekk_host() -> str:
+    """Builds the hostname of the team's kvekk (Quack) catalog server.
 
     Returns:
-        str: The value of PARQEDIT_DB_PORT, or an empty string if not set.
+        str: The hostname in the format ``{team_name}.kvekk.svc.cluster.local``,
+        where team_name keeps its hyphens (e.g. ``dapla-ffunk``).
     """
-    port_number: str = os.getenv("PARQEDIT_DB_PORT", "")
-    return port_number
+    return f"{get_team_name()}.kvekk.svc.cluster.local"
+
+
+def get_kvekk_token() -> str:
+    """Fetches a personal token for authenticating against the kvekk server.
+
+    Returns:
+        str: A Keycloak token for the current user with the ``kvekk`` audience.
+    """
+    token: str = AuthClient().fetch_personal_token(audiences=["kvekk"])
+    return token
 
 
 def create_config() -> dict[str, str]:
@@ -76,8 +88,7 @@ def create_config() -> dict[str, str]:
 
     Returns:
         dict[str, str]: A dictionary containing the following keys:
-            - dbname: The name of the database.
-            - dbuser: The database user, formatted as a service account email.
+            - host: Hostname of the team's kvekk (Quack) catalog server.
             - data_path: The GCS path used for temporary parquedit data.
             - catalog_name: The catalog name derived from the team name.
             - metadata_schema: The metadata schema derived from the team name.
@@ -85,41 +96,19 @@ def create_config() -> dict[str, str]:
     """
     environment: str = get_dapla_environment()
     team_name: str = get_team_name().replace("-", "_")
-    port_number: str = get_port_number()
 
-    if environment == "prod":
-        config = {
-            "dbname": "parquedit",
-            "dbuser": f"{get_dapla_group()}@dapla-group-sa-p-ye.iam",
-            "data_path": f"gs://{get_bucket_name()}/.parquedit_data",
-            "catalog_name": team_name,
-            "metadata_schema": f"team_{team_name}",
-            "port_number": port_number,
-            "host": "localhost",
-        }
-
-    elif environment == "test":
-        config = {
-            "dbname": "parquedit",
-            "dbuser": f"{get_dapla_group()}@dapla-group-sa-t-57.iam",
-            "data_path": f"gs://{get_bucket_name()}/.parquedit_data",
-            "catalog_name": team_name,
-            "metadata_schema": f"team_{team_name}",
-            "port_number": port_number,
-            "host": "localhost",
-        }
-
+    if environment in ("prod", "test"):
+        metadata_schema = f"team_{team_name}"
     else:
-        # "any other (e.g. local/dev) environment share the same config.
-        config = {
-            "dbname": "dapla-ffunk",
-            "dbuser": f"{get_dapla_group()}@dapla-group-sa-t-57.iam",
-            "data_path": f"gs://{get_bucket_name()}/.parquedit_data",
-            "catalog_name": team_name,
-            "metadata_schema": team_name,
-            "port_number": port_number,
-            "host": "localhost",
-        }
+        # Any other (e.g. local/dev) environment.
+        metadata_schema = team_name
+
+    config = {
+        "host": get_kvekk_host(),
+        "data_path": f"gs://{get_bucket_name()}/.parquedit_data",
+        "catalog_name": team_name,
+        "metadata_schema": metadata_schema,
+    }
 
     logger.debug(
         "Resolved config for environment '%s': catalog='%s', metadata_schema='%s'",

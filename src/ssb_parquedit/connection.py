@@ -7,6 +7,8 @@ import duckdb
 import duckdb_core_ext_ducklake
 import gcsfs
 
+from .functions import get_kvekk_token
+
 logger = logging.getLogger(__name__)
 
 _CLOSED_MSG = "Connection is closed."
@@ -41,7 +43,7 @@ def connect(extensions: tuple[str, ...] = ()) -> duckdb.DuckDBPyConnection:
     download them.
 
     Args:
-        extensions: Extension names to load, e.g. ``("ducklake", "postgres")``.
+        extensions: Extension names to load, e.g. ``("ducklake", "quack")``.
 
     Returns:
         A DuckDB connection with the given extensions loaded.
@@ -60,13 +62,12 @@ class DuckDBConnection:
     """Manages DuckDB connection with DuckLake catalog integration.
 
     Handles connection lifecycle, GCS filesystem registration, DuckLake
-    and Postgres extension loading, and catalog attachment.
+    and Quack extension loading, and catalog attachment.
 
     Example:
         >>> # doctest: +SKIP
         >>> config = {
-        ...     "dbname": "mydb",
-        ...     "dbuser": "user",
+        ...     "host": "dapla-ffunk.kvekk.svc.cluster.local",
         ...     "catalog_name": "my_catalog",
         ...     "data_path": "gs://bucket/path",
         ...     "metadata_schema": "ducklake",
@@ -83,35 +84,43 @@ class DuckDBConnection:
         """Initialize DuckDB connection with DuckLake catalog.
 
         Creates a new DuckDB connection, loads the required extensions,
-        registers the GCS filesystem, and attaches the DuckLake
-        catalog backed by PostgreSQL.
+        registers the GCS filesystem, stores the kvekk token in a Quack
+        secret, and attaches the DuckLake catalog whose metadata is hosted
+        on the team's kvekk (Quack) server.
 
         Args:
             db_config: Database configuration dict with the following keys:
 
-                - ``dbname``: PostgreSQL database name.
-                - ``dbuser``: PostgreSQL user.
-                - ``host``: PostgreSQL host.
-                - ``port_number``: PostgreSQL port.
+                - ``host``: Hostname of the kvekk (Quack) server.
                 - ``catalog_name``: Name of the DuckLake catalog to attach.
                 - ``data_path``: GCS path for data storage (e.g. ``gs://bucket/path``).
-                - ``metadata_schema``: PostgreSQL schema for DuckLake metadata.
+                - ``metadata_schema``: Schema on the server for DuckLake metadata.
+                - ``token`` (optional): Token for the kvekk server. Fetched
+                  with ``dapla_auth_client`` when not given.
 
         """
-        self._conn = connect(("httpfs", "ducklake", "postgres"))
+        token = db_config.get("token") or get_kvekk_token()
+        host = db_config["host"]
+
+        self._conn = connect(("httpfs", "ducklake", "quack"))
 
         self._conn.register_filesystem(DuckDBGCSFileSystem())
 
+        # The secret is scoped to the server, so later ATTACHes of
+        # 'quack:{host}' (e.g. catalog export/import) authenticate too.
+        escaped_token = token.replace("'", "''")
+        self._conn.sql(
+            f"CREATE SECRET kvekk (TYPE quack, TOKEN '{escaped_token}', "
+            f"SCOPE 'quack:{host}')"
+        )
+
+        # kvekk is only reachable inside the cluster and serves plain HTTP.
         self._conn.sql(f"""
-            ATTACH 'ducklake:postgres:
-                dbname={db_config["dbname"]}
-                user={db_config["dbuser"]}
-                host={db_config["host"]}
-                port={db_config["port_number"]}
-            ' AS {db_config["catalog_name"]}
+            ATTACH 'ducklake:quack:{host}' AS {db_config["catalog_name"]}
             (DATA_PATH '{db_config["data_path"]}',
             METADATA_SCHEMA {db_config["metadata_schema"]},
-            DATA_INLINING_ROW_LIMIT 300);
+            DATA_INLINING_ROW_LIMIT 300,
+            META_DISABLE_SSL TRUE);
             """)
         self._conn.sql(f"USE {db_config['catalog_name']}")
 

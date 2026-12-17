@@ -20,6 +20,8 @@ dependencies = [
     "duckdb-core-ext-ducklake (==2.0.1)",
     "duckdb-core-ext-postgres (==2.0.1)",
     "duckdb-core-ext-sqlite (==2.0.1)",
+    "dapla-auth-client (>=3.0.0,<4.0.0)",
+    "duckdb-core-ext-quack (==2.0.1)",
 ]
 
 [project.urls]

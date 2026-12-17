@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 
 from ssb_parquedit.functions import create_config
@@ -5,7 +7,8 @@ from ssb_parquedit.functions import get_bucket_name
 from ssb_parquedit.functions import get_dapla_environment
 from ssb_parquedit.functions import get_dapla_group
 from ssb_parquedit.functions import get_dapla_user
-from ssb_parquedit.functions import get_port_number
+from ssb_parquedit.functions import get_kvekk_host
+from ssb_parquedit.functions import get_kvekk_token
 from ssb_parquedit.functions import get_team_name
 
 
@@ -107,42 +110,49 @@ class TestGetDaplaEnvironment:
         assert out == "test"
 
 
-class TestGetPortNumber:
-    def test_env_not_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("PARQEDIT_DB_PORT", False)
-        out = get_port_number()
+class TestGetKvekkHost:
+    def test_keeps_hyphens_in_team_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DAPLA_GROUP_CONTEXT", "dapla-ffunk-developers")
+        out = get_kvekk_host()
 
-        assert out == ""
+        assert out == "dapla-ffunk.kvekk.svc.cluster.local"
 
-    def test_env_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PARQEDIT_DB_PORT", "1234")
-        out = get_port_number()
 
-        assert out == "1234"
+class TestGetKvekkToken:
+    def test_requests_kvekk_audience(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = MagicMock()
+        client.return_value.fetch_personal_token.return_value = "tok"
+        monkeypatch.setattr("ssb_parquedit.functions.AuthClient", client)
+
+        assert get_kvekk_token() == "tok"
+        client.return_value.fetch_personal_token.assert_called_once_with(
+            audiences=["kvekk"]
+        )
 
 
 class TestCreateConfig:
-    def test_enviroment_test(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DAPLA_ENVIRONMENT", "test")
+    @pytest.mark.parametrize("environment", ["test", "prod"])
+    def test_environment_test_and_prod(
+        self, monkeypatch: pytest.MonkeyPatch, environment: str
+    ) -> None:
+        monkeypatch.setenv("DAPLA_ENVIRONMENT", environment)
+        monkeypatch.setenv("DAPLA_GROUP_CONTEXT", "dapla-ffunk-developers")
         out = create_config()
 
-        assert out["dbname"] == "parquedit"
-        assert "@dapla-group-sa-t-57.iam" in out["dbuser"]
-
-    def test_enviroment_prod(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DAPLA_ENVIRONMENT", "prod")
-        out = create_config()
-
-        assert out["dbname"] == "parquedit"
-        assert "@dapla-group-sa-p-ye.iam" in out["dbuser"]
-        assert "team_" in out["metadata_schema"]
+        assert out == {
+            "host": "dapla-ffunk.kvekk.svc.cluster.local",
+            "data_path": f"gs://ssb-dapla-ffunk-data-produkt-{environment}/.parquedit_data",
+            "catalog_name": "dapla_ffunk",
+            "metadata_schema": "team_dapla_ffunk",
+        }
 
     def test_environment_not_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("DAPLA_ENVIRONMENT", False)
+        monkeypatch.setenv("DAPLA_GROUP_CONTEXT", "dapla-ffunk-developers")
         out = create_config()
 
-        assert out["dbname"] == "dapla-ffunk"
-        assert "@dapla-group-sa-t-57.iam" in out["dbuser"]
+        assert out["host"] == "dapla-ffunk.kvekk.svc.cluster.local"
+        assert out["metadata_schema"] == "dapla_ffunk"
 
 
 class TestGetDaplaUser:
