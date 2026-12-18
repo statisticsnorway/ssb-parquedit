@@ -3,6 +3,7 @@
 import datetime
 import logging
 import os
+import re
 import shutil
 import tempfile
 from typing import Any
@@ -13,6 +14,8 @@ from .maintenance import MaintenanceOperations
 from .query import QueryOperations
 
 logger = logging.getLogger(__name__)
+
+_INLINED_DATA_TABLE = re.compile(r"ducklake_inlined_data_(\d+)_\d+")
 
 
 class CatalogExportImport:
@@ -229,6 +232,37 @@ class CatalogExportImport:
         """).fetchall()
         return {table_name for (table_name,) in rows}
 
+    def _inlined_select_list(self, schema: str, table_name: str, table_id: int) -> str:
+        """Build the select list for an inlined data table of the backup.
+
+        Backups from the old PostgreSQL catalog store text columns of inlined
+        data tables as BLOB, while the catalog declares them ``varchar``, which
+        makes DuckLake fail when reading them. Such columns are decoded back
+        to VARCHAR.
+        """
+        text_columns = {
+            name
+            for (name,) in self.conn.sql(f"""
+                SELECT column_name
+                FROM from_backup.{schema}.ducklake_column
+                WHERE table_id = {table_id} AND lower(column_type) = 'varchar'
+            """).fetchall()
+        }
+        columns = self.conn.sql(f"""
+            SELECT column_name, data_type
+            FROM duckdb_columns()
+            WHERE database_name = 'from_backup'
+            AND schema_name = '{schema}'
+            AND table_name = '{table_name}'
+            ORDER BY column_index
+        """).fetchall()
+        return ", ".join(
+            f'decode("{name}") AS "{name}"'
+            if data_type == "BLOB" and name in text_columns
+            else f'"{name}"'
+            for name, data_type in columns
+        )
+
     def _replace_catalog_tables(self, schema: str) -> None:
         """Make ``restore_db.schema`` mirror ``from_backup.schema`` in one transaction."""
         backup_tables = self._list_tables("from_backup", schema)
@@ -239,15 +273,18 @@ class CatalogExportImport:
 
             for table_name in sorted(backup_tables):
                 logger.debug("Copying %s.%s ...", schema, table_name)
-                # Inlined data tables have user-defined columns that can differ
-                # from the backup's even when the name matches, so recreate them.
-                if table_name in target_tables and table_name.startswith(
-                    "ducklake_inlined_data_"
-                ):
-                    self.conn.sql(f"DROP TABLE restore_db.{schema}.{table_name}")
-                    target_tables.discard(table_name)
-
-                if table_name in target_tables:
+                inlined = _INLINED_DATA_TABLE.fullmatch(table_name)
+                if inlined:
+                    # Inlined data tables have user-defined columns that can differ
+                    # from the backup's even when the name matches, so recreate them.
+                    if table_name in target_tables:
+                        self.conn.sql(f"DROP TABLE restore_db.{schema}.{table_name}")
+                    self.conn.sql(f"""
+                        CREATE TABLE restore_db.{schema}.{table_name} AS
+                        SELECT {self._inlined_select_list(schema, table_name, int(inlined.group(1)))}
+                        FROM from_backup.{schema}.{table_name}
+                    """)
+                elif table_name in target_tables:
                     self.conn.sql(f"""
                         DELETE FROM restore_db.{schema}.{table_name}
                     """)
