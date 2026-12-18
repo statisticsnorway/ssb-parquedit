@@ -239,6 +239,14 @@ class CatalogExportImport:
 
             for table_name in sorted(backup_tables):
                 logger.debug("Copying %s.%s ...", schema, table_name)
+                # Inlined data tables have user-defined columns that can differ
+                # from the backup's even when the name matches, so recreate them.
+                if table_name in target_tables and table_name.startswith(
+                    "ducklake_inlined_data_"
+                ):
+                    self.conn.sql(f"DROP TABLE restore_db.{schema}.{table_name}")
+                    target_tables.discard(table_name)
+
                 if table_name in target_tables:
                     self.conn.sql(f"""
                         DELETE FROM restore_db.{schema}.{table_name}
