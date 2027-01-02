@@ -42,7 +42,8 @@ def cities_table(pe: ParquEdit) -> ParquEdit:
 
 
 def dumps_wrapper(*args: Any, **kwargs: Any) -> str:
-    return _dumps(*args, **(kwargs | {"default": lambda obj: "mock"}))
+    kwargs["default"] = lambda obj: "mock"
+    return _dumps(*args, **kwargs)
 
 
 class TestBuildAuditMetadata:
@@ -203,7 +204,7 @@ class TestDMLOperationsTransaction:
             if record.name == "ssb_parquedit.dml"
             and record.getMessage() == "Rollback failed"
         )
-        assert record.exc_info is not None
+        assert isinstance(record.exc_info, tuple)
         assert record.exc_info[1] is rollback_error
 
 
